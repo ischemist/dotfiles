@@ -165,4 +165,12 @@ fi
 [ "$(git -C "$fixture/repo" branch --show-current)" = obey-mismatch ] || fail "failed obey should stay on branch"
 assert_ref_present obey-mismatch
 
+git -C "$fixture/repo" branch atomic-delete master
+atomic_expected=$(git -C "$fixture/repo" rev-parse refs/heads/atomic-delete)
+git -C "$fixture/repo" branch -f atomic-delete refs/heads/advanced
+if git -C "$fixture/repo" update-ref -d refs/heads/atomic-delete "$atomic_expected" 2>/dev/null; then
+  fail "conditional deletion should reject an advanced branch"
+fi
+assert_ref_present atomic-delete
+
 printf '%s\n' "obey and smash tests passed"

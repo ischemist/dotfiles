@@ -153,7 +153,7 @@ inspect_worktree() {
   fi
 
   git -C "$repo_root" worktree remove "$worktree"
-  git -C "$repo_root" branch -D "$branch" >/dev/null
+  git -C "$repo_root" update-ref -d "refs/heads/$branch" "$head"
   print_result "SMASHED" "$branch" "merged PR #$PUPPET_PR_NUMBER worktree: $worktree"
 }
 
@@ -199,7 +199,7 @@ inspect_branch() {
   if [ "$apply" = false ]; then
     print_result "SMASH" "$local_branch" "merged PR #$PUPPET_PR_NUMBER: local branch"
   else
-    git -C "$repo_root" branch -D "$local_branch" >/dev/null
+    git -C "$repo_root" update-ref -d "refs/heads/$local_branch" "$head"
     print_result "SMASHED" "$local_branch" "merged PR #$PUPPET_PR_NUMBER: local branch"
   fi
 }

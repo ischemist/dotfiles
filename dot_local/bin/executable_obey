@@ -72,5 +72,5 @@ fi
 
 git -C "$repo_root" switch master
 git -C "$repo_root" pull --ff-only
-git -C "$repo_root" branch -D "$branch" >/dev/null
+git -C "$repo_root" update-ref -d "refs/heads/$branch" "$PUPPET_PR_HEAD_OID"
 printf 'Obeyed master: deleted %s from merged PR #%s.\n' "$branch" "$PUPPET_PR_NUMBER"
