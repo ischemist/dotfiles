@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=/dev/null
+. "$script_dir/../libexec/puppets/github-pr.sh"
+
+usage() {
+  cat <<'EOF'
+usage: obey
+
+If the clean current branch exactly matches the head of its merged GitHub pull
+request, switch to master, update it with a fast-forward pull, and delete the
+finished local branch.
+EOF
+}
+
+case "${1:-}" in
+  "") ;;
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
+
+if ! command -v gh >/dev/null 2>&1; then
+  printf '%s\n' "obey requires the GitHub CLI (gh)" >&2
+  exit 127
+fi
+
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || {
+  printf '%s\n' "obey must run inside a Git repository" >&2
+  exit 2
+}
+branch=$(git -C "$repo_root" branch --show-current)
+
+if [ -z "$branch" ]; then
+  printf '%s\n' "obey will not act on a detached HEAD" >&2
+  exit 1
+fi
+if [ "$branch" = "master" ]; then
+  printf '%s\n' "already on master"
+  git -C "$repo_root" pull --ff-only
+  exit
+fi
+if [ -n "$(git -C "$repo_root" status --porcelain --untracked-files=normal)" ]; then
+  printf '%s\n' "obey will not leave a dirty worktree" >&2
+  exit 1
+fi
+
+if ! puppet_load_pr "$branch"; then
+  printf 'obey could not look up the PR for %s\n' "$branch" >&2
+  exit 1
+fi
+
+if [ "$PUPPET_PR_COUNT" != "1" ]; then
+  printf 'obey expected one PR for %s, found %s\n' "$branch" "$PUPPET_PR_COUNT" >&2
+  exit 1
+fi
+if [ "$PUPPET_PR_STATE" != "MERGED" ] || [ "$PUPPET_PR_MERGED_AT" = "-" ]; then
+  printf 'obey will not delete %s: PR #%s is %s\n' "$branch" "$PUPPET_PR_NUMBER" "$PUPPET_PR_STATE" >&2
+  exit 1
+fi
+if [ "$(git -C "$repo_root" rev-parse HEAD)" != "$PUPPET_PR_HEAD_OID" ]; then
+  printf 'obey will not delete %s: its tip differs from merged PR #%s\n' "$branch" "$PUPPET_PR_NUMBER" >&2
+  exit 1
+fi
+
+git -C "$repo_root" switch master
+git -C "$repo_root" pull --ff-only
+git -C "$repo_root" update-ref -d "refs/heads/$branch" "$PUPPET_PR_HEAD_OID"
+printf 'Obeyed master: deleted %s from merged PR #%s.\n' "$branch" "$PUPPET_PR_NUMBER"
