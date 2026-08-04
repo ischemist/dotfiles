@@ -251,7 +251,7 @@ smash           # preview merged branches and worktrees
 smash --apply   # remove eligible branches and worktrees
 ```
 
-`obey` only deletes a clean current branch when its tip exactly matches the head of its merged GitHub pull request. `smash` applies the same check to other local branches and linked worktrees, preserving checked-out base branches, dirty worktrees, open or ambiguous PRs, and branches changed after merge.
+`obey` only deletes a clean current branch when its tip exactly matches the head of its merged GitHub pull request. `smash` applies the same check to other local branches and linked worktrees, preserving checked-out base branches, dirty or locked worktrees, ignored local data, open or ambiguous PRs, and branches changed after merge. Stale worktree metadata is skipped during inspection and pruned after an applied cleanup.
 
 global gitignore lives at:
 

@@ -7,6 +7,28 @@ obey="$repo_root/dot_local/bin/executable_obey"
 fixture=$(mktemp -d "${TMPDIR:-/tmp}/puppet-test.XXXXXX")
 trap 'rm -rf "$fixture"' EXIT
 
+fail() {
+  printf 'assertion failed: %s\n' "$1" >&2
+  exit 1
+}
+
+assert_match() {
+  if ! printf '%s\n' "$2" | grep -q "$1"; then
+    printf 'assertion failed: %s\n--- output ---\n%s\n' "$1" "$2" >&2
+    exit 1
+  fi
+}
+
+assert_ref_present() {
+  git -C "$fixture/repo" show-ref --verify --quiet "refs/heads/$1" || fail "branch $1 should exist"
+}
+
+assert_ref_absent() {
+  if git -C "$fixture/repo" show-ref --verify --quiet "refs/heads/$1"; then
+    fail "branch $1 should not exist"
+  fi
+}
+
 git init -q --bare "$fixture/origin.git"
 git init -q -b master "$fixture/repo"
 git -C "$fixture/repo" config user.name "Puppet Test"
@@ -15,6 +37,7 @@ git -C "$fixture/repo" config commit.gpgsign false
 touch "$fixture/repo/README"
 git -C "$fixture/repo" add README
 git -C "$fixture/repo" commit -qm initial
+master_head=$(git -C "$fixture/repo" rev-parse HEAD)
 git -C "$fixture/repo" remote add origin "$fixture/origin.git"
 git -C "$fixture/repo" push -qu origin master
 
@@ -31,6 +54,20 @@ git -C "$fixture/repo" worktree add -qb dirty "$fixture/dirty"
 dirty_head=$(git -C "$fixture/dirty" rev-parse HEAD)
 touch "$fixture/dirty/untracked"
 
+git -C "$fixture/repo" worktree add -qb ignored "$fixture/ignored"
+printf '*.secret\n' > "$fixture/ignored/.gitignore"
+git -C "$fixture/ignored" add .gitignore
+git -C "$fixture/ignored" commit -qm ignore
+ignored_head=$(git -C "$fixture/ignored" rev-parse HEAD)
+printf 'keep me\n' > "$fixture/ignored/data.secret"
+
+git -C "$fixture/repo" worktree add -qb locked "$fixture/locked"
+locked_head=$(git -C "$fixture/locked" rev-parse HEAD)
+git -C "$fixture/repo" worktree lock --reason test "$fixture/locked"
+
+git -C "$fixture/repo" worktree add -qb stale "$fixture/stale"
+mv "$fixture/stale" "$fixture/stale-moved"
+
 git -C "$fixture/repo" worktree add -qb loose "$fixture/loose"
 touch "$fixture/loose/loose"
 git -C "$fixture/loose" add loose
@@ -38,41 +75,75 @@ git -C "$fixture/loose" commit -qm loose
 loose_head=$(git -C "$fixture/loose" rev-parse HEAD)
 git -C "$fixture/repo" worktree remove "$fixture/loose"
 
-gh() {
-  local branch=""
-  while [ "$#" -gt 0 ]; do
-    if [ "$1" = "--head" ]; then
-      branch=$2
-      break
-    fi
-    shift
-  done
-  case "$branch" in
-    merged) printf '1\tMERGED\t2026-01-01T00:00:00Z\t%s\t1\n' "$MERGED_HEAD" ;;
-    open) printf '1\tOPEN\t-\t%s\t2\n' "$OPEN_HEAD" ;;
-    dirty) printf '1\tMERGED\t2026-01-01T00:00:00Z\t%s\t3\n' "$DIRTY_HEAD" ;;
-    loose) printf '1\tMERGED\t2026-01-01T00:00:00Z\t%s\t4\n' "$LOOSE_HEAD" ;;
-    obeyed) printf '1\tMERGED\t2026-01-01T00:00:00Z\t%s\t5\n' "$OBEYED_HEAD" ;;
-    *) printf '0\t-\t-\t-\t-\n' ;;
-  esac
+git -C "$fixture/repo" worktree add -qb advanced "$fixture/advanced"
+touch "$fixture/advanced/advanced"
+git -C "$fixture/advanced" add advanced
+git -C "$fixture/advanced" commit -qm advanced
+git -C "$fixture/repo" worktree remove "$fixture/advanced"
+git -C "$fixture/repo" tag advanced "$master_head"
+
+git -C "$fixture/repo" branch lookup-fails master
+
+emit_pr() {
+  jq -cn --arg state "$1" --arg merged_at "$2" --arg oid "$3" --argjson number "$4" \
+    '[{state: $state, mergedAt: (if $merged_at == "-" then null else $merged_at end), headRefOid: $oid, number: $number}]'
 }
 
-export MERGED_HEAD="$merged_head" OPEN_HEAD="$open_head" DIRTY_HEAD="$dirty_head"
-export LOOSE_HEAD="$loose_head" OBEYED_HEAD=""
-export -f gh
+gh() {
+  local branch="" jq_filter="" payload
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --head) branch=$2; shift 2 ;;
+      --jq) jq_filter=$2; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  case "$branch" in
+    merged) payload=$(emit_pr MERGED 2026-01-01T00:00:00Z "$MERGED_HEAD" 1) ;;
+    open) payload=$(emit_pr OPEN - "$OPEN_HEAD" 2) ;;
+    dirty) payload=$(emit_pr MERGED 2026-01-01T00:00:00Z "$DIRTY_HEAD" 3) ;;
+    loose) payload=$(emit_pr MERGED 2026-01-01T00:00:00Z "$LOOSE_HEAD" 4) ;;
+    obeyed) payload=$(emit_pr MERGED 2026-01-01T00:00:00Z "$OBEYED_HEAD" 5) ;;
+    ignored) payload=$(emit_pr MERGED 2026-01-01T00:00:00Z "$IGNORED_HEAD" 6) ;;
+    locked) payload=$(emit_pr MERGED 2026-01-01T00:00:00Z "$LOCKED_HEAD" 7) ;;
+    advanced|obey-mismatch) payload=$(emit_pr MERGED 2026-01-01T00:00:00Z "$MASTER_HEAD" 8) ;;
+    lookup-fails) return 1 ;;
+    *) payload='[]' ;;
+  esac
+  printf '%s\n' "$payload" | jq -r "$jq_filter"
+}
+
+export MASTER_HEAD="$master_head" MERGED_HEAD="$merged_head" OPEN_HEAD="$open_head"
+export DIRTY_HEAD="$dirty_head" LOOSE_HEAD="$loose_head" IGNORED_HEAD="$ignored_head"
+export LOCKED_HEAD="$locked_head" OBEYED_HEAD=""
+export -f emit_pr gh
 
 preview=$(cd "$fixture/repo" && bash "$smash")
-printf '%s\n' "$preview" | grep -q '^SMASH.*merged.*merged PR #1 worktree'
-printf '%s\n' "$preview" | grep -q '^KEEP.*open.*OPEN PR #2'
-printf '%s\n' "$preview" | grep -q '^KEEP.*dirty.*dirty worktree'
-printf '%s\n' "$preview" | grep -q '^SMASH.*loose.*merged PR #4: local branch'
+assert_match '^SMASH.*merged.*merged PR #1 worktree' "$preview"
+assert_match '^KEEP.*open.*OPEN PR #2' "$preview"
+assert_match '^KEEP.*dirty.*dirty worktree' "$preview"
+assert_match '^KEEP.*ignored.*ignored files in worktree' "$preview"
+assert_match '^KEEP.*locked.*locked worktree' "$preview"
+assert_match '^KEEP.*stale.*missing worktree directory' "$preview"
+assert_match '^SMASH.*loose.*merged PR #4: local branch' "$preview"
+assert_match '^KEEP.*advanced.*tip differs from merged PR #8' "$preview"
+assert_match '^KEEP.*lookup-fails.*GitHub lookup failed' "$preview"
+assert_match '^2 item(s) eligible\.' "$preview"
 
 (cd "$fixture/repo" && bash "$smash" --apply >/dev/null)
-[ ! -d "$fixture/merged" ]
-! git -C "$fixture/repo" show-ref --verify --quiet refs/heads/merged
-! git -C "$fixture/repo" show-ref --verify --quiet refs/heads/loose
-[ -d "$fixture/open" ]
-[ -d "$fixture/dirty" ]
+[ ! -d "$fixture/merged" ] || fail "merged worktree should be removed"
+assert_ref_absent merged
+assert_ref_absent loose
+assert_ref_present open
+assert_ref_present dirty
+assert_ref_present ignored
+assert_ref_present locked
+assert_ref_present advanced
+assert_ref_present lookup-fails
+[ -f "$fixture/ignored/data.secret" ] || fail "ignored data should be preserved"
+if git -C "$fixture/repo" worktree list --porcelain | grep -q "worktree $fixture/stale"; then
+  fail "stale worktree metadata should be pruned"
+fi
 
 git -C "$fixture/repo" switch -qc obeyed
 touch "$fixture/repo/obeyed"
@@ -81,7 +152,17 @@ git -C "$fixture/repo" commit -qm obeyed
 OBEYED_HEAD=$(git -C "$fixture/repo" rev-parse HEAD)
 export OBEYED_HEAD
 (cd "$fixture/repo" && bash "$obey" >/dev/null)
-[ "$(git -C "$fixture/repo" branch --show-current)" = master ]
-! git -C "$fixture/repo" show-ref --verify --quiet refs/heads/obeyed
+[ "$(git -C "$fixture/repo" branch --show-current)" = master ] || fail "obey should switch to master"
+assert_ref_absent obeyed
 
-printf '%s\n' "master, obey, and smash tests passed"
+git -C "$fixture/repo" switch -qc obey-mismatch
+touch "$fixture/repo/obey-mismatch"
+git -C "$fixture/repo" add obey-mismatch
+git -C "$fixture/repo" commit -qm obey-mismatch
+if (cd "$fixture/repo" && bash "$obey" >/dev/null 2>&1); then
+  fail "obey should reject a branch changed after merge"
+fi
+[ "$(git -C "$fixture/repo" branch --show-current)" = obey-mismatch ] || fail "failed obey should stay on branch"
+assert_ref_present obey-mismatch
+
+printf '%s\n' "obey and smash tests passed"

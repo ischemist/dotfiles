@@ -27,6 +27,7 @@ run_check "bash syntax" bash -n \
   scripts/test-puppets \
   dot_local/bin/executable_obey \
   dot_local/bin/executable_smash \
+  dot_local/libexec/puppets/github-pr.sh \
   dot_config/dotfiles/shell/common.sh \
   dot_config/dotfiles/shell/path.sh \
   dot_config/dotfiles/shell/aliases.sh \
@@ -50,6 +51,7 @@ if command -v shellcheck >/dev/null 2>&1; then
     scripts/test-puppets \
     dot_local/bin/executable_obey \
     dot_local/bin/executable_smash \
+    dot_local/libexec/puppets/github-pr.sh \
     dot_config/dotfiles/shell/*.sh \
     dot_bashrc \
     dot_profile

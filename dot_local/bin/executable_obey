@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=/dev/null
+. "$script_dir/../libexec/puppets/github-pr.sh"
+
 usage() {
   cat <<'EOF'
 usage: obey
@@ -48,25 +52,25 @@ if [ -n "$(git -C "$repo_root" status --porcelain --untracked-files=normal)" ]; 
   exit 1
 fi
 
-pr_data=$(gh pr list --head "$branch" --state all --limit 100 \
-  --json number,state,mergedAt,headRefOid \
-  --jq 'length as $n | if $n == 1 then [($n|tostring), .[0].state, (.[0].mergedAt // "-"), .[0].headRefOid, (.[0].number|tostring)] | @tsv else [($n|tostring), "-", "-", "-", "-"] | @tsv end')
-IFS=$'\t' read -r pr_count pr_state pr_merged_at pr_head_oid pr_number <<< "$pr_data"
+if ! puppet_load_pr "$branch"; then
+  printf 'obey could not look up the PR for %s\n' "$branch" >&2
+  exit 1
+fi
 
-if [ "$pr_count" != "1" ]; then
-  printf 'obey expected one PR for %s, found %s\n' "$branch" "$pr_count" >&2
+if [ "$PUPPET_PR_COUNT" != "1" ]; then
+  printf 'obey expected one PR for %s, found %s\n' "$branch" "$PUPPET_PR_COUNT" >&2
   exit 1
 fi
-if [ "$pr_state" != "MERGED" ] || [ "$pr_merged_at" = "-" ]; then
-  printf 'obey will not delete %s: PR #%s is %s\n' "$branch" "$pr_number" "$pr_state" >&2
+if [ "$PUPPET_PR_STATE" != "MERGED" ] || [ "$PUPPET_PR_MERGED_AT" = "-" ]; then
+  printf 'obey will not delete %s: PR #%s is %s\n' "$branch" "$PUPPET_PR_NUMBER" "$PUPPET_PR_STATE" >&2
   exit 1
 fi
-if [ "$(git -C "$repo_root" rev-parse HEAD)" != "$pr_head_oid" ]; then
-  printf 'obey will not delete %s: its tip differs from merged PR #%s\n' "$branch" "$pr_number" >&2
+if [ "$(git -C "$repo_root" rev-parse HEAD)" != "$PUPPET_PR_HEAD_OID" ]; then
+  printf 'obey will not delete %s: its tip differs from merged PR #%s\n' "$branch" "$PUPPET_PR_NUMBER" >&2
   exit 1
 fi
 
 git -C "$repo_root" switch master
 git -C "$repo_root" pull --ff-only
 git -C "$repo_root" branch -D "$branch" >/dev/null
-printf 'Obeyed master: deleted %s from merged PR #%s.\n' "$branch" "$pr_number"
+printf 'Obeyed master: deleted %s from merged PR #%s.\n' "$branch" "$PUPPET_PR_NUMBER"
