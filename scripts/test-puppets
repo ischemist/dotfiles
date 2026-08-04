@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+smash="$repo_root/dot_local/bin/executable_smash"
+obey="$repo_root/dot_local/bin/executable_obey"
+fixture=$(mktemp -d "${TMPDIR:-/tmp}/puppet-test.XXXXXX")
+trap 'rm -rf "$fixture"' EXIT
+
+git init -q --bare "$fixture/origin.git"
+git init -q -b master "$fixture/repo"
+git -C "$fixture/repo" config user.name "Puppet Test"
+git -C "$fixture/repo" config user.email "puppet@example.com"
+git -C "$fixture/repo" config commit.gpgsign false
+touch "$fixture/repo/README"
+git -C "$fixture/repo" add README
+git -C "$fixture/repo" commit -qm initial
+git -C "$fixture/repo" remote add origin "$fixture/origin.git"
+git -C "$fixture/repo" push -qu origin master
+
+git -C "$fixture/repo" worktree add -qb merged "$fixture/merged"
+touch "$fixture/merged/merged"
+git -C "$fixture/merged" add merged
+git -C "$fixture/merged" commit -qm merged
+merged_head=$(git -C "$fixture/merged" rev-parse HEAD)
+
+git -C "$fixture/repo" worktree add -qb open "$fixture/open"
+open_head=$(git -C "$fixture/open" rev-parse HEAD)
+
+git -C "$fixture/repo" worktree add -qb dirty "$fixture/dirty"
+dirty_head=$(git -C "$fixture/dirty" rev-parse HEAD)
+touch "$fixture/dirty/untracked"
+
+git -C "$fixture/repo" worktree add -qb loose "$fixture/loose"
+touch "$fixture/loose/loose"
+git -C "$fixture/loose" add loose
+git -C "$fixture/loose" commit -qm loose
+loose_head=$(git -C "$fixture/loose" rev-parse HEAD)
+git -C "$fixture/repo" worktree remove "$fixture/loose"
+
+gh() {
+  local branch=""
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--head" ]; then
+      branch=$2
+      break
+    fi
+    shift
+  done
+  case "$branch" in
+    merged) printf '1\tMERGED\t2026-01-01T00:00:00Z\t%s\t1\n' "$MERGED_HEAD" ;;
+    open) printf '1\tOPEN\t-\t%s\t2\n' "$OPEN_HEAD" ;;
+    dirty) printf '1\tMERGED\t2026-01-01T00:00:00Z\t%s\t3\n' "$DIRTY_HEAD" ;;
+    loose) printf '1\tMERGED\t2026-01-01T00:00:00Z\t%s\t4\n' "$LOOSE_HEAD" ;;
+    obeyed) printf '1\tMERGED\t2026-01-01T00:00:00Z\t%s\t5\n' "$OBEYED_HEAD" ;;
+    *) printf '0\t-\t-\t-\t-\n' ;;
+  esac
+}
+
+export MERGED_HEAD="$merged_head" OPEN_HEAD="$open_head" DIRTY_HEAD="$dirty_head"
+export LOOSE_HEAD="$loose_head" OBEYED_HEAD=""
+export -f gh
+
+preview=$(cd "$fixture/repo" && bash "$smash")
+printf '%s\n' "$preview" | grep -q '^SMASH.*merged.*merged PR #1 worktree'
+printf '%s\n' "$preview" | grep -q '^KEEP.*open.*OPEN PR #2'
+printf '%s\n' "$preview" | grep -q '^KEEP.*dirty.*dirty worktree'
+printf '%s\n' "$preview" | grep -q '^SMASH.*loose.*merged PR #4: local branch'
+
+(cd "$fixture/repo" && bash "$smash" --apply >/dev/null)
+[ ! -d "$fixture/merged" ]
+! git -C "$fixture/repo" show-ref --verify --quiet refs/heads/merged
+! git -C "$fixture/repo" show-ref --verify --quiet refs/heads/loose
+[ -d "$fixture/open" ]
+[ -d "$fixture/dirty" ]
+
+git -C "$fixture/repo" switch -qc obeyed
+touch "$fixture/repo/obeyed"
+git -C "$fixture/repo" add obeyed
+git -C "$fixture/repo" commit -qm obeyed
+OBEYED_HEAD=$(git -C "$fixture/repo" rev-parse HEAD)
+export OBEYED_HEAD
+(cd "$fixture/repo" && bash "$obey" >/dev/null)
+[ "$(git -C "$fixture/repo" branch --show-current)" = master ]
+! git -C "$fixture/repo" show-ref --verify --quiet refs/heads/obeyed
+
+printf '%s\n' "master, obey, and smash tests passed"

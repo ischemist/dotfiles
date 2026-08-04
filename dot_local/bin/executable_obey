@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+usage: obey
+
+If the clean current branch exactly matches the head of its merged GitHub pull
+request, switch to master, update it with a fast-forward pull, and delete the
+finished local branch.
+EOF
+}
+
+case "${1:-}" in
+  "") ;;
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
+
+if ! command -v gh >/dev/null 2>&1; then
+  printf '%s\n' "obey requires the GitHub CLI (gh)" >&2
+  exit 127
+fi
+
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || {
+  printf '%s\n' "obey must run inside a Git repository" >&2
+  exit 2
+}
+branch=$(git -C "$repo_root" branch --show-current)
+
+if [ -z "$branch" ]; then
+  printf '%s\n' "obey will not act on a detached HEAD" >&2
+  exit 1
+fi
+if [ "$branch" = "master" ]; then
+  printf '%s\n' "already on master"
+  git -C "$repo_root" pull --ff-only
+  exit
+fi
+if [ -n "$(git -C "$repo_root" status --porcelain --untracked-files=normal)" ]; then
+  printf '%s\n' "obey will not leave a dirty worktree" >&2
+  exit 1
+fi
+
+pr_data=$(gh pr list --head "$branch" --state all --limit 100 \
+  --json number,state,mergedAt,headRefOid \
+  --jq 'length as $n | if $n == 1 then [($n|tostring), .[0].state, (.[0].mergedAt // "-"), .[0].headRefOid, (.[0].number|tostring)] | @tsv else [($n|tostring), "-", "-", "-", "-"] | @tsv end')
+IFS=$'\t' read -r pr_count pr_state pr_merged_at pr_head_oid pr_number <<< "$pr_data"
+
+if [ "$pr_count" != "1" ]; then
+  printf 'obey expected one PR for %s, found %s\n' "$branch" "$pr_count" >&2
+  exit 1
+fi
+if [ "$pr_state" != "MERGED" ] || [ "$pr_merged_at" = "-" ]; then
+  printf 'obey will not delete %s: PR #%s is %s\n' "$branch" "$pr_number" "$pr_state" >&2
+  exit 1
+fi
+if [ "$(git -C "$repo_root" rev-parse HEAD)" != "$pr_head_oid" ]; then
+  printf 'obey will not delete %s: its tip differs from merged PR #%s\n' "$branch" "$pr_number" >&2
+  exit 1
+fi
+
+git -C "$repo_root" switch master
+git -C "$repo_root" pull --ff-only
+git -C "$repo_root" branch -D "$branch" >/dev/null
+printf 'Obeyed master: deleted %s from merged PR #%s.\n' "$branch" "$pr_number"

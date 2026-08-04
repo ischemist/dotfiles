@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+apply=false
+
+usage() {
+  cat <<'EOF'
+usage: smash [--apply]
+
+Preview or remove local branches and linked worktrees whose branch tip matches
+the head of a merged GitHub pull request. Preview is the default.
+EOF
+}
+
+case "${1:-}" in
+  "") ;;
+  --apply) apply=true ;;
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
+
+if [ "$#" -gt 1 ]; then
+  usage >&2
+  exit 2
+fi
+
+if ! command -v gh >/dev/null 2>&1; then
+  printf '%s\n' "smash requires the GitHub CLI (gh)" >&2
+  exit 127
+fi
+
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || {
+  printf '%s\n' "smash must run inside a Git repository" >&2
+  exit 2
+}
+default_branch=$(git -C "$repo_root" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
+default_branch=${default_branch#origin/}
+
+primary_worktree=""
+worktree=""
+branch=""
+eligible=0
+preserved=0
+checked_out_branches=()
+
+print_result() {
+  printf '%-8s  %-32s  %s\n' "$1" "$2" "$3"
+}
+
+load_pr() {
+  local pr_data
+
+  pr_data=$(gh pr list --head "$1" --state all --limit 100 \
+    --json number,state,mergedAt,headRefOid \
+    --jq 'length as $n | if $n == 1 then [($n|tostring), .[0].state, (.[0].mergedAt // "-"), .[0].headRefOid, (.[0].number|tostring)] | @tsv else [($n|tostring), "-", "-", "-", "-"] | @tsv end') || return 1
+  IFS=$'\t' read -r pr_count pr_state pr_merged_at pr_head_oid pr_number <<< "$pr_data"
+}
+
+is_checked_out() {
+  local candidate
+  for candidate in "${checked_out_branches[@]}"; do
+    if [ "$candidate" = "$1" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+inspect_worktree() {
+  local dirty head
+
+  if [ -z "$worktree" ]; then
+    return 0
+  fi
+
+  if [ -n "$branch" ]; then
+    checked_out_branches+=("$branch")
+  fi
+
+  if [ -z "$primary_worktree" ]; then
+    primary_worktree=$worktree
+    print_result "KEEP" "${branch:-(detached)}" "primary worktree: $worktree"
+    preserved=$((preserved + 1))
+    return
+  fi
+
+  if [ -z "$branch" ]; then
+    print_result "KEEP" "(detached)" "no local branch: $worktree"
+    preserved=$((preserved + 1))
+    return
+  fi
+
+  dirty=$(git -C "$worktree" status --porcelain --untracked-files=normal)
+  if [ -n "$dirty" ]; then
+    print_result "KEEP" "$branch" "dirty worktree: $worktree"
+    preserved=$((preserved + 1))
+    return
+  fi
+
+  if ! load_pr "$branch"; then
+    print_result "KEEP" "$branch" "GitHub lookup failed: $worktree"
+    preserved=$((preserved + 1))
+    return
+  fi
+  if [ "$pr_count" != "1" ]; then
+    print_result "KEEP" "$branch" "expected one PR, found $pr_count: $worktree"
+    preserved=$((preserved + 1))
+    return
+  fi
+  if [ "$pr_state" != "MERGED" ] || [ "$pr_merged_at" = "-" ]; then
+    print_result "KEEP" "$branch" "$pr_state PR #$pr_number: $worktree"
+    preserved=$((preserved + 1))
+    return
+  fi
+
+  head=$(git -C "$worktree" rev-parse HEAD)
+  if [ "$head" != "$pr_head_oid" ]; then
+    print_result "KEEP" "$branch" "tip differs from merged PR #$pr_number: $worktree"
+    preserved=$((preserved + 1))
+    return
+  fi
+
+  eligible=$((eligible + 1))
+  if [ "$apply" = false ]; then
+    print_result "SMASH" "$branch" "merged PR #$pr_number worktree: $worktree"
+    return
+  fi
+
+  git -C "$repo_root" worktree remove "$worktree"
+  git -C "$repo_root" branch -D "$branch" >/dev/null
+  print_result "SMASHED" "$branch" "merged PR #$pr_number worktree: $worktree"
+}
+
+inspect_branch() {
+  local local_branch=$1 head
+
+  if is_checked_out "$local_branch"; then
+    return
+  fi
+  if [ "$local_branch" = "master" ] || { [ -n "$default_branch" ] && [ "$local_branch" = "$default_branch" ]; }; then
+    print_result "KEEP" "$local_branch" "protected base branch"
+    preserved=$((preserved + 1))
+    return
+  fi
+  if ! load_pr "$local_branch"; then
+    print_result "KEEP" "$local_branch" "GitHub lookup failed: local branch"
+    preserved=$((preserved + 1))
+    return
+  fi
+  if [ "$pr_count" != "1" ]; then
+    print_result "KEEP" "$local_branch" "expected one PR, found $pr_count: local branch"
+    preserved=$((preserved + 1))
+    return
+  fi
+  if [ "$pr_state" != "MERGED" ] || [ "$pr_merged_at" = "-" ]; then
+    print_result "KEEP" "$local_branch" "$pr_state PR #$pr_number: local branch"
+    preserved=$((preserved + 1))
+    return
+  fi
+
+  head=$(git -C "$repo_root" rev-parse "$local_branch")
+  if [ "$head" != "$pr_head_oid" ]; then
+    print_result "KEEP" "$local_branch" "tip differs from merged PR #$pr_number: local branch"
+    preserved=$((preserved + 1))
+    return
+  fi
+
+  eligible=$((eligible + 1))
+  if [ "$apply" = false ]; then
+    print_result "SMASH" "$local_branch" "merged PR #$pr_number: local branch"
+  else
+    git -C "$repo_root" branch -D "$local_branch" >/dev/null
+    print_result "SMASHED" "$local_branch" "merged PR #$pr_number: local branch"
+  fi
+}
+
+printf '%-8s  %-32s  %s\n' "ACTION" "BRANCH" "REASON"
+
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in
+    worktree\ *)
+      if [ -n "$worktree" ]; then
+        inspect_worktree
+      fi
+      worktree=${line#worktree }
+      branch=""
+      ;;
+    branch\ refs/heads/*) branch=${line#branch refs/heads/} ;;
+    "")
+      inspect_worktree
+      worktree=""
+      branch=""
+      ;;
+  esac
+done < <(git -C "$repo_root" worktree list --porcelain)
+inspect_worktree
+
+while IFS= read -r branch; do
+  inspect_branch "$branch"
+done < <(git -C "$repo_root" for-each-ref --format='%(refname:short)' refs/heads)
+
+if [ "$apply" = true ]; then
+  git -C "$repo_root" worktree prune
+  printf '\nSmashed %d item(s); preserved %d.\n' "$eligible" "$preserved"
+else
+  printf '\n%d item(s) eligible. Run smash --apply to remove them.\n' "$eligible"
+fi
