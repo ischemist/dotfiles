@@ -153,8 +153,13 @@ inspect_worktree() {
   fi
 
   git -C "$repo_root" worktree remove "$worktree"
-  git -C "$repo_root" update-ref -d "refs/heads/$branch" "$head"
-  print_result "SMASHED" "$branch" "merged PR #$PUPPET_PR_NUMBER worktree: $worktree"
+  if git -C "$repo_root" update-ref -d "refs/heads/$branch" "$head" 2>/dev/null; then
+    print_result "SMASHED" "$branch" "merged PR #$PUPPET_PR_NUMBER worktree: $worktree"
+  else
+    eligible=$((eligible - 1))
+    preserved=$((preserved + 1))
+    print_result "KEEP" "$branch" "branch advanced during cleanup; worktree removed: $worktree"
+  fi
 }
 
 inspect_branch() {
@@ -199,8 +204,13 @@ inspect_branch() {
   if [ "$apply" = false ]; then
     print_result "SMASH" "$local_branch" "merged PR #$PUPPET_PR_NUMBER: local branch"
   else
-    git -C "$repo_root" update-ref -d "refs/heads/$local_branch" "$head"
-    print_result "SMASHED" "$local_branch" "merged PR #$PUPPET_PR_NUMBER: local branch"
+    if git -C "$repo_root" update-ref -d "refs/heads/$local_branch" "$head" 2>/dev/null; then
+      print_result "SMASHED" "$local_branch" "merged PR #$PUPPET_PR_NUMBER: local branch"
+    else
+      eligible=$((eligible - 1))
+      preserved=$((preserved + 1))
+      print_result "KEEP" "$local_branch" "branch advanced during cleanup: local branch"
+    fi
   fi
 }
 
