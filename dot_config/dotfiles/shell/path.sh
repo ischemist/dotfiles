@@ -14,7 +14,6 @@ path_append() {
   esac
 }
 
-[ -d "$HOME/.local/bin" ] && path_prepend "$HOME/.local/bin"
 [ -d "$HOME/bin" ] && path_prepend "$HOME/bin"
 [ -d "$HOME/.atuin/bin" ] && path_prepend "$HOME/.atuin/bin"
 [ -d "$HOME/.n/bin" ] && path_prepend "$HOME/.n/bin"
@@ -29,6 +28,12 @@ elif [ -d "$HOME/Library/pnpm" ]; then
   PNPM_HOME="$HOME/Library/pnpm"
   export PNPM_HOME
   path_prepend "$PNPM_HOME"
+fi
+
+# ~/.local/bin goes first even when PATH already lists it: its gh wrapper must shadow Homebrew's gh.
+if [ -d "$HOME/.local/bin" ]; then
+  PATH=$(printf '%s' ":$PATH:" | sed "s#:$HOME/.local/bin:#:#g; s#^:##; s#:\$##")
+  PATH="$HOME/.local/bin:$PATH"
 fi
 
 export PATH
