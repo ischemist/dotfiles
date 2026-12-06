@@ -391,7 +391,7 @@ class Tests(unittest.TestCase):
         r=self.run_cli('status'); self.assertEqual((r.returncode,r.stderr),(3,'refused\n'))
         th.join(5); srv.close()
         self.assertEqual(got[0],{'argv':['merge','--pr','1','--expect-head','abc','--repo',TEST_REPO]})
-        self.assertEqual(got[1],{'argv':['status']})
+        self.assertEqual(got[1],{'argv':['status','--repo',TEST_REPO]})
         # Foreign repos never leave this Mac; an unreachable approval Mac says so.
         r=self.run_cli('unlock','--pr','1','--repo','someone/elsewhere'); self.assertIn('not covered',r.stderr)
         r=self.run_cli('lock'); self.assertEqual(r.returncode,1); self.assertIn('Could not reach the approval Mac',r.stderr)

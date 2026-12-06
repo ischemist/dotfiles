@@ -594,7 +594,14 @@ def remote(agent, args, argv):
     if 'remote' not in agent.c:
         raise Failure('Merges, reruns and workflow runs for this Mac are approved on Anton\'s work Mac, and that link is not set up yet. '
                       'Nothing was done. Tell Anton what is ready and stop.')
-    if args.command in ('unlock', 'merge', 'rerun', 'cancel', 'dispatch'):
+    repo = REPO
+    if args.command in ('lock', 'status'):
+        # These take no repo locally; the approval Mac ignores it for them, so send one only when this checkout names one.
+        try:
+            repo = resolve_repo('', agent.c.get('owners', ['ischemist']))
+        except Failure:
+            repo = ''
+    if repo:
         # Always name the repo resolved here, never one the far side would have to guess.
         argv, skip = [a for a in argv], False
         kept = []
@@ -603,7 +610,7 @@ def remote(agent, args, argv):
             if a == '--repo': skip = True; continue
             if a.startswith('--repo='): continue
             kept.append(a)
-        argv = kept + ['--repo', REPO]
+        argv = kept + ['--repo', repo]
     host, _, port = agent.c['remote'].rpartition(':')
     try:
         with socket.create_connection((host, int(port)), timeout=15) as s:
