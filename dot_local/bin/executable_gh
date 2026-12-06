@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""gh wrapper: github.com goes through the narrow app login; merges, reruns and workflow runs are refused and routed to gh-agent."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+# What to say when a command needs more than the narrow login allows.
+GRANT = ('Merges, reruns and workflow runs need Anton\'s YubiKey grant. Use: gh-agent %s\n'
+         'No grant yet? Run it yourself: gh-agent unlock --pr N --as MODEL (a window asks Anton; give it an 11-minute timeout and report what it printed; '
+         'release runs need --allow-rerun WORKFLOW.yml and no --pr). Do not ask Anton to type it.')
+# Machines without the merge login: grants are approved and held on Anton's work Mac, with his YubiKey.
+NO_MERGE_APP = 'Merges, reruns and workflow runs are approved on Anton\'s work Mac, with his YubiKey. Tell him what is ready and stop.'
+ELSEWHERE = 'Merges, reruns and workflow runs outside %s are Anton\'s, on the GitHub website. Tell him what is ready and stop.'
+REAL = os.environ.get('GH_AGENT_REAL_GH') or next((g for g in ('/opt/homebrew/bin/gh', '/usr/bin/gh', '/usr/local/bin/gh') if os.path.exists(g)), '')
+# Values of these flags are free text or data, never the repo being addressed.
+TEXT = {'-b', '--body', '-t', '--title', '-c', '--comment', '-n', '--notes', '-S', '--search', '-q', '--jq', '--template', '-f', '--raw-field', '-F',
+        '--field', '--body-file', '--json', '-l', '--label', '-H', '--header', '--input', '--subject', '-d', '--description', '--add-label', '--remove-label'}
+
+def repo_name(value):
+    value = value.strip().rstrip('/')
+    value = re.sub(r'^(https?://|ssh://)?(git@)?(www\.|api\.)?github\.com[/:](repos/)?', '', value, flags=re.I)
+    value = re.sub(r'\.git$', '', value)
+    return '/'.join(value.split('/')[:2]).lower()
+
+def target(args):
+    data = {i + 1 for i, a in enumerate(args) if a in TEXT}
+    if args[:1] != ['api']:
+        for i, a in enumerate(args):
+            if i in data: continue
+            if a in ('-R', '--repo') and i + 1 < len(args): return repo_name(args[i + 1])
+            if a.startswith('--repo='): return repo_name(a[7:])
+            if a.startswith('-R') and len(a) > 2: return repo_name(a[2:])
+    for i, a in enumerate(args):
+        if i in data: continue
+        if re.match(r'https?://(www\.|api\.)?github\.com/(repos/)?[^/\s]+/[^/\s?#]+(\S*)$', a, re.I): return repo_name(re.split('[?#]', a)[0])
+        if args[0] == 'api' and re.match(r'/?repos/[^/\s{]+/[^/\s?#{]+', a): return repo_name(re.split('[?#]', a.lstrip('/'))[0][len('repos/'):])
+        if args[0] == 'repo' and i >= 2 and re.match(r'[\w.-]+/[\w.-]+$', a): return repo_name(a)
+    if os.environ.get('GH_REPO'): return repo_name(os.environ['GH_REPO'])
+    p = subprocess.run(['git', 'remote', 'get-url', 'origin'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    # A checkout whose origin is not on GitHub (a local or play remote) names no GitHub repo.
+    return repo_name(p.stdout) if p.returncode == 0 and re.search(r'github\.com[/:]', p.stdout, re.I) else None
+
+def config():
+    try:
+        return json.loads(Path(os.environ.get('GH_AGENT_CONFIG', '~/.config/gh-agent/config.json')).expanduser().read_text())
+    except (OSError, ValueError):
+        return {}
+
+def everyday_token():
+    p = subprocess.run([str(Path(__file__).resolve().with_name('gh-agent')), 'token'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if p.returncode or not p.stdout.strip():
+        sys.exit(p.stderr.strip() or 'Everyday token unavailable; run gh-agent login everyday')
+    return p.stdout.strip()
+
+def main():
+    args = sys.argv[1:]
+    if not os.path.isabs(REAL) or os.path.realpath(REAL) == os.path.realpath(__file__):
+        sys.exit('gh wrapper: the real gh is not configured')
+    # Tools that ask gh for "the" github.com login (T3 does, and caches it for 5 minutes) get the narrow
+    # one: the broad login is gone. The everyday token always has 25+ minutes left when handed out.
+    explicit = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN')  # a caller's own token always wins
+    if args[:2] in (['auth', 'token'], ['auth', 'status']) and not explicit:
+        flags = args[2:]
+        host = next((flags[i + 1] for i, a in enumerate(flags[:-1]) if a in ('-h', '--hostname')), os.environ.get('GH_HOST') or 'github.com')
+        host = next((a.split('=', 1)[1] for a in flags if a.startswith('--hostname=')), host)
+        if host == 'github.com':
+            os.environ['GH_TOKEN'] = everyday_token()
+            if args[1] == 'token':
+                print(os.environ['GH_TOKEN'])  # Real gh would answer --user from the keyring, which is empty.
+                return
+    # Managing the logins themselves is never routed.
+    managed = bool(args) and args[0] not in ('auth', 'config', 'extension', 'alias', 'completion', 'version', '--version', 'help', '--help')
+    repo = target(args) if managed else None
+    owners = [o.lower() for o in config().get('owners', ['ischemist'])]
+    covered = repo is not None and repo.split('/')[0] in owners
+    if managed:
+        words, skip = [], False
+        for a in args:
+            if skip: skip = False; continue
+            if a in ('-R', '--repo'): skip = True; continue
+            if a.startswith(('--repo=', '-R')): continue
+            words.append(a)
+        use = {('pr', 'merge'): 'merge --pr N --expect-head SHA', ('run', 'rerun'): 'rerun --pr N --run ID [--job JOB_ID]', ('run', 'cancel'): 'cancel --pr N --run ID', ('workflow', 'run'): 'dispatch --workflow FILE --ref master'}.get(tuple(words[:2]))
+        if use:
+            if repo is None:
+                sys.exit('gh wrapper: name the repo with -R OWNER/NAME')
+            if not covered:
+                sys.exit(ELSEWHERE % ', '.join(owners))
+            c = config()
+            sys.exit(GRANT % use if 'merge_client_id' in c or 'remote' in c else NO_MERGE_APP)
+    if managed and not explicit:
+        os.environ['GH_TOKEN'] = everyday_token()
+        if repo is not None and not covered:
+            # The narrow login reads public repos but no other private one; say why rather than leave a bare 404.
+            code = subprocess.run([REAL] + args).returncode
+            if code:
+                print('gh wrapper: on this Mac gh works only in ' + ', '.join(owners) + ' repos, and reads public repos. '
+                      'git over SSH still works. For a PR in ' + repo + ', give Anton its link; he follows it in the browser.', file=sys.stderr)
+            sys.exit(code)
+    os.execv(REAL, [REAL] + args)
+
+if __name__ == '__main__':
+    main()

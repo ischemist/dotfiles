@@ -12,3 +12,10 @@ ast-grep/
 Library/
 dot_oh-my-zsh/
 {{ end -}}
+{{ if ne .chezmoi.os "darwin" -}}
+.config/gh-agent/
+{{ end -}}
+{{/* The gh wrapper needs an everyday gh-agent login (gh-agent login everyday); without one it would break gh. */}}
+{{ if not (stat (joinPath .chezmoi.homeDir ".local/state/gh-agent/everyday.json")) -}}
+.local/bin/gh
+{{ end -}}

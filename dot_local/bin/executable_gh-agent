@@ -1,0 +1,682 @@
+#!/usr/bin/env python3
+"""Scoped GitHub user tokens; no third-party Python dependencies."""
+import argparse
+import calendar
+import contextlib
+import fcntl
+import hmac
+import json
+import os
+import re
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+# The repo this call (or this grant's daemon) acts on; set once in main() or run_daemon() and never changed after.
+REPO = ''
+FAILED = ('failure', 'cancelled', 'timed_out', 'startup_failure')
+# What Anton cannot see from a file name.
+MEANS = {}
+def wants_window(args):
+    """Agents name themselves with --as, and their command tools often run in a terminal; Anton types without it."""
+    return bool(args.model) or not sys.stdin.isatty()
+
+
+class Failure(Exception):
+    pass
+
+def repo_name(value):
+    value = value.strip().rstrip('/')
+    value = re.sub(r'^(https?://|ssh://)?(git@)?(www\.)?github\.com[/:]', '', value, flags=re.I)
+    return re.sub(r'\.git$', '', value).lower()
+
+def resolve_repo(given, owners):
+    """--repo, else GH_REPO, else the current checkout's origin. Only repos of the configured owners."""
+    value = given or os.environ.get('GH_REPO')
+    if not value:
+        try:
+            p = subprocess.run(['git', 'remote', 'get-url', 'origin'], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            p = None
+        value = p.stdout if p and p.returncode == 0 and re.search(r'github\.com[/:]', p.stdout, re.I) else ''
+    repo = repo_name(value) if value else ''
+    if not re.fullmatch(r'[\w.-]+/[\w.-]+', repo):
+        raise Failure('Name the repo: --repo OWNER/NAME (or run inside its checkout)')
+    if repo.split('/')[0] not in [o.lower() for o in owners]:
+        raise Failure(repo + ' is not covered by gh-agent (only ' + ', '.join(owners) + '); merges there are Anton\'s, on the GitHub website')
+    return repo
+class Offline(Failure):
+    'No definite answer from GitHub (network, timeout or 5xx). The stored login may still be good.'
+class Refused(Failure):
+    'GitHub definitely rejected the stored login.'
+
+def private_dir(path):
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.is_symlink() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
+        raise Failure('Unsafe directory permissions; run chmod 700 on the gh-agent directory')
+
+def plain(text):
+    """An agent's own line for the window: one short line, no control or direction characters."""
+    return ''.join(c for c in ' '.join(text.split()) if c.isprintable())[:90]
+
+def child_env():
+    # Do not inherit ambient credentials into age or git subprocesses.
+    env = {k: v for k, v in os.environ.items() if not any(s in k.upper() for s in ('TOKEN', 'SECRET', 'PASSWORD', 'AUTH'))}
+    # age looks for its YubiKey plugin on PATH, which agents may start without Homebrew.
+    env['PATH'] = '/opt/homebrew/bin:' + env.get('PATH', '/usr/bin:/bin')
+    return env
+
+class Agent:
+    def __init__(self):
+        self.config_path = Path(os.environ.get('GH_AGENT_CONFIG', '~/.config/gh-agent/config.json')).expanduser()
+        self.c = json.loads(self.config_path.read_text())
+        private_dir(self.config_path.parent)
+        if self.config_path.is_symlink() or self.config_path.stat().st_mode & 0o077 or self.config_path.stat().st_uid != os.getuid():
+            raise Failure('Unsafe config; run chmod 600 on config.json')
+        self.state = Path(self.c.get('state_dir', '~/.local/state/gh-agent')).expanduser()
+        private_dir(self.state)
+        self.api = 'https://api.github.com'
+        self.oauth = 'https://github.com'
+        # Loopback fake mode requires an explicit private config. Environment alone cannot redirect credentials.
+        if 'test_server' in self.c:
+            if self.c.get('test_only') is not True:
+                raise Failure('Test server requires test_only config; remove test_server')
+            u = urllib.parse.urlsplit(self.c['test_server'])
+            if u.scheme != 'http' or u.hostname != '127.0.0.1' or u.username or u.password:
+                raise Failure('Test server must be IPv4 loopback; fix config')
+            self.api = self.oauth = self.c['test_server'].rstrip('/')
+        self.sock = str(self.state / 'daemon.sock')
+
+    @contextlib.contextmanager
+    def locked(self, name):
+        fd = os.open(self.state / (name + '.lock'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def crash(self, point):
+        if self.c.get('test_only') and os.environ.get('GH_AGENT_CRASH') == point:
+            os._exit(91)
+
+    def write(self, name, data):
+        dest = self.state / name
+        temp = self.state / (name + '.new')
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'wb') as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(data)
+            self.crash('write')
+            f.flush()
+            os.fsync(f.fileno())
+        self.crash('fsync')
+        os.replace(temp, dest)
+        self.crash('rename')
+        d = os.open(self.state, os.O_RDONLY)
+        try:
+            os.fsync(d)
+        finally:
+            os.close(d)
+        self.crash('dirsync')
+
+    def read(self, name):
+        p = self.state / name
+        if p.is_symlink() or p.stat().st_mode & 0o077 or p.stat().st_uid != os.getuid():
+            raise Failure('Unsafe state file; run chmod 600 on gh-agent state files')
+        return p.read_bytes()
+
+    def request(self, path, data=None, token=None, method=None, oauth=False):
+        headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'gh-agent', 'X-GitHub-Api-Version': '2022-11-28'}
+        if token:
+            headers['Authorization'] = 'Bearer ' + token
+        if data is not None:
+            headers['Content-Type'] = 'application/json'
+        req = urllib.request.Request((self.oauth if oauth else self.api) + path, data=None if data is None else json.dumps(data).encode(), headers=headers, method=method)
+        # No redirects: Authorization must never move to a different host.
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+        try:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()).open(req, timeout=20) as r:
+                raw = r.read()
+                return json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as error:
+            code = error.code
+            error.close()
+            if code >= 500:
+                raise Offline('GitHub is unavailable (HTTP %d); try again' % code) from None
+            raise Failure('GitHub refused the request (HTTP %d)' % code) from None
+        except Exception:
+            raise Offline('Could not reach GitHub; check the network and try again') from None
+
+    def client(self, role):
+        return self.c['everyday_client_id'] if role == 'everyday' else self.c['merge_client_id']
+
+    def key(self):
+        """The plugged-in YubiKey to use, in config order. Given every identity at once, age asks for one that may be absent."""
+        plugin = str(Path(self.c.get('age', 'age')).with_name('age-plugin-yubikey'))
+        try:
+            listed = subprocess.run([plugin, '--list'], capture_output=True, text=True, env=child_env(), timeout=20).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            raise Failure('Could not list YubiKeys; check that one is plugged in') from None
+        attached = re.findall(r'Serial: (\d+)', listed)
+        for key in self.c['keys']:
+            if str(key['serial']) in attached:
+                return key
+        raise Failure('No YubiKey with a merge key is plugged in; plug in ' + ' or '.join(k['name'] for k in self.c['keys']))
+
+    def age(self, data, decrypt=False):
+        args = [self.c.get('age', 'age')]
+        if decrypt:
+            args += ['-d', '-i', str(Path(decrypt).expanduser())]
+        else:
+            for recipient in self.c['recipients']:
+                args += ['-r', recipient]
+            if not self.c['recipients']:
+                raise Failure('No recipients; configure recipients before gh-agent login merge')
+        try:
+            p = subprocess.run(args, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=child_env(), timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            raise Failure('age failed or touch timed out; run gh-agent unlock again') from None
+        if p.returncode:
+            # age's diagnostics name keys and serials, never the decrypted text.
+            lines = [l for l in p.stderr.decode(errors='replace').splitlines() if 'error' in l.lower()]
+            raise Failure('No touch, or the YubiKey refused. Run gh-agent unlock again. ' + (lines[0][:200] if lines else ''))
+        return p.stdout
+
+    def persist(self, role, pair):
+        if role == 'everyday':
+            self.write('everyday.json', json.dumps(pair).encode())
+        else:
+            ciphertext = self.age(pair['refresh_token'].encode())
+            self.crash('encrypt')
+            self.write('merge.age', ciphertext)
+
+    def refresh(self, role, refresh):
+        # Offline is retried with the same refresh token: if GitHub never saw the request it still works, and if
+        # GitHub rotated but the answer was lost, the next try is Refused and says how to recover.
+        self.crash('before_request')
+        for wait in (1, 3, None):
+            try:
+                p = self.request('/login/oauth/access_token', {'client_id': self.client(role), 'grant_type': 'refresh_token', 'refresh_token': refresh}, oauth=True)
+                break
+            except Offline:
+                if wait is None:
+                    raise
+                time.sleep(wait)
+        self.crash('response')
+        if 'access_token' not in p or 'refresh_token' not in p:
+            raise Refused('GitHub rejected the stored ' + role + ' login. This happens if an earlier renewal was interrupted. If nothing was interrupted, '
+                          'someone else may have used it: press Revoke all user tokens on the app page. Then run gh-agent login ' + role)
+        p['expires_at'] = time.time() + p['expires_in']
+        self.persist(role, p)
+        self.crash('persisted')
+        return p
+
+    def token(self):
+        with self.locked('everyday'):
+            p = json.loads(self.read('everyday.json'))
+            if p['expires_at'] - time.time() < 1800:
+                try:
+                    p = self.refresh('everyday', p['refresh_token'])
+                except Offline:
+                    # Offline: hand out the stored token only if it outlives a consumer's cache (T3 keeps gh auth token 5 minutes).
+                    if p['expires_at'] - time.time() < 360:
+                        raise
+            return p['access_token']
+
+    def login(self, role):
+        if role == 'merge' and self.daemon_alive():
+            raise Failure('A merge grant is active; run gh-agent lock first')
+        with self.locked(role):
+            d = self.request('/login/device/code', {'client_id': self.client(role)}, oauth=True)
+            print(json.dumps({'code': d['user_code'], 'url': d['verification_uri']}), flush=True)
+            deadline = time.time() + d['expires_in']
+            interval = d.get('interval', 5)
+            while time.time() < deadline:
+                time.sleep(interval)
+                try:
+                    p = self.request('/login/oauth/access_token', {'client_id': self.client(role), 'device_code': d['device_code'], 'grant_type': 'urn:ietf:params:oauth:grant-type:device_code'}, oauth=True)
+                except Offline:
+                    continue
+                if p.get('error') == 'authorization_pending':
+                    continue
+                if p.get('error') == 'slow_down':
+                    interval += 5
+                    continue
+                if 'refresh_token' not in p:
+                    raise Failure('Device authorization failed; run gh-agent login ' + role)
+                p['expires_at'] = time.time() + p['expires_in']
+                self.persist(role, p)
+                (self.state / 'ALERT').unlink(missing_ok=True) if role == 'merge' else None
+                return {'logged_in': role}
+            raise Failure('Device code expired; run gh-agent login ' + role)
+
+    def no_grant(self):
+        try:
+            last = json.loads(self.read('last-grant.json'))
+        except (OSError, ValueError, Failure):
+            return 'No open grant. Run gh-agent unlock --pr N --as MODEL yourself, in the repo checkout or with --repo OWNER/NAME: it opens Anton\'s approval window (give it an 11-minute timeout). Do not ask him to type it'
+        ended = 'expired at ' if time.time() >= last['deadline'] else 'ended before '
+        return 'No open grant: the last one %s%s. Nothing was done. Run the unlock yourself: it opens Anton\'s approval window (give it an 11-minute timeout); do not ask him to type it. If that grant was for your work: %s --as MODEL. Otherwise name your own PR: gh-agent unlock --pr N --as MODEL' % (
+            ended, time.strftime('%H:%M', time.localtime(last['deadline'])), last['command'])
+
+    def daemon_alive(self):
+        fd = os.open(self.state / 'merge.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+
+    def call(self, obj):
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(90)
+                s.connect(self.sock)
+                s.sendall(json.dumps(obj).encode() + b'\n')
+                answer = json.loads(s.makefile('rb').readline(65537))
+        except (OSError, ValueError):
+            raise Failure(self.no_grant()) from None
+        if 'error' in answer:
+            raise Failure(answer['error'])
+        return answer
+
+    def ask(self, args, key):
+        """When an agent asks, show Anton what he would allow and wait for him, so the touch starts when he is ready.
+        This is for clarity and timing. The YubiKey touch is the actual lock. Returns the open window."""
+        items = []
+        for n in args.pr:
+            try:
+                pr = self.request('/repos/%s/pulls/%d' % (REPO, n), token=self.token())
+                merged, title = bool(pr.get('merged')), ''.join(c for c in ' '.join(pr['title'].split()) if c.isprintable())[:160]
+                stat = '+%d \u2212%d' % (pr['additions'], pr['deletions']) if 'additions' in pr else None
+            except Failure:
+                merged, title, stat = False, '(title unavailable)', None
+            items.append({'kind': 'rerun' if merged else 'merge', 'head': '#%d' % n, 'text': ('already merged, only its failed PR checks: ' if merged else '') + title, 'stat': stat})
+        items += [{'kind': 'branch', 'head': b, 'text': 'the PR from this branch, also one opened later'} for b in args.branch]
+        for w in args.allow_dispatch:
+            name, _, ref = w.partition('@')
+            items.append({'kind': 'deploy', 'head': name, 'text': 'on %s%s' % (ref or 'master', ', ' + MEANS[name] if name in MEANS else '')})
+        for w in args.allow_rerun:
+            name, _, run = w.partition('#')
+            what = 'only run ' + run if run else 'failed runs from a day ago onward, or cancel running ones'
+            items.append({'kind': 'rerun', 'head': name, 'text': what + (', ' + MEANS[name] if name in MEANS else '')})
+        request = {'repo': REPO, 'duration': '1 hour' if args.duration == '1h' else '6 hours', 'key': key['name'], 'items': items, 'keepOpen': args.keep_open, 'adding': args.add, 'hype': plain(args.hype), 'cope': plain(args.cope), 'model': plain(args.model)[:32]}
+        tool = self.c.get('test_dialog') if self.c.get('test_only') else str(Path('~/.local/libexec/gh-agent-window').expanduser())
+        try:
+            # The request is data on stdin, never code, and the window never sees a token.
+            w = subprocess.Popen([tool], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=child_env())
+            w.stdin.write(json.dumps(request) + '\n'); w.stdin.flush()
+            answer = w.stdout.readline().strip()  # The window answers Deny by itself after 10 minutes.
+        except OSError:
+            raise Failure('Could not show the approval window; ask Anton to run gh-agent unlock in Terminal') from None
+        if answer != 'Allow':
+            w.stdin.close()
+            raise Failure('Anton did not allow it (denied, or no answer in 10 minutes). Do not ask again unless he says so')
+        return w
+
+    @staticmethod
+    def tell(window, word):
+        try:
+            if window:
+                window.stdin.write(word + '\n'); window.stdin.flush()
+        except OSError:
+            pass  # The window is a convenience; losing it changes nothing.
+
+    def touch(self, key, tries, window=None):
+        for attempt in range(1, tries + 1):
+            self.tell(window, 'touch')
+            print('Touch the ' + key['name'] + ' now (about 15 seconds)', file=sys.stderr, flush=True)
+            try:
+                return self.age(self.read('merge.age'), key['identity']).decode()
+            except Failure:
+                if attempt == tries:
+                    raise
+
+    def unlock(self, args):
+        # Keep the role lock for the daemon lifetime: no concurrent unlock/login can rotate its token.
+        fd = os.open(self.state / 'merge.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            raise Failure('A grant is already open (gh-agent status names its repo); add to it with gh-agent unlock --add ..., or end it with gh-agent lock')
+        key = self.key()
+        window = self.ask(args, key) if wants_window(args) else None
+        try:
+            result = self.open_grant(args, key, window, fd)
+        except BaseException:
+            self.tell(window, 'fail')
+            raise
+        self.tell(window, 'ok')
+        return result
+
+    def extend(self, args):
+        if not self.daemon_alive():
+            raise Failure('No open grant to add to; run gh-agent unlock without --add')
+        key = self.key()
+        window = self.ask(args, key) if wants_window(args) else None
+        try:
+            proof = self.touch(key, 3 if window else 1, window)
+            result = self.call({'command': 'extend', 'repo': REPO, 'proof': proof, 'prs': [str(n) for n in args.pr], 'branches': args.branch,
+                                'workflows': [w if '@' in w else w + '@master' for w in args.allow_dispatch], 'reruns': args.allow_rerun})
+        except BaseException:
+            self.tell(window, 'fail')
+            raise
+        self.tell(window, 'ok')
+        return result
+
+    def open_grant(self, args, key, window, fd):
+        pair = self.refresh('merge', self.touch(key, 3 if window else 1, window))
+        token = pair['access_token']
+        grant = {'prs': [str(n) for n in args.pr], 'branches': list(args.branch), 'workflows': [w if '@' in w else w + '@master' for w in args.allow_dispatch], 'reruns': list(args.allow_rerun), 'done': [], 'keep_open': args.keep_open, 'opened': time.time()}
+        grant['rerun_prs'] = []
+        for n in grant['prs']:
+            pr = self.request('/repos/' + REPO + '/pulls/' + n, token=token)
+            if pr['state'] != 'open' and not pr.get('merged'):
+                raise Failure('PR ' + n + ' was closed without merging; nothing was unlocked')
+            if pr.get('merged'):
+                grant['rerun_prs'].append(n)  # granted for its checks only; its closed state is not finished work
+        deadline = time.time() + (3600 if args.duration == '1h' else 21600)
+        again = ['gh-agent unlock --repo ' + REPO] + ['--pr %d' % n for n in args.pr] + ['--branch ' + b for b in args.branch] + ['--allow-dispatch ' + w for w in args.allow_dispatch] + ['--allow-rerun ' + w for w in args.allow_rerun]
+        again += ['--keep-open'] * args.keep_open + ['--for 6h'] * (args.duration == '6h')
+        self.write('last-grant.json', json.dumps({'command': ' '.join(again), 'deadline': deadline}).encode())
+        # A fresh process, not a fork: macOS networking crashes in a forked child. The tokens travel through a private
+        # pipe, and the inherited descriptor keeps the role lock for the daemon's lifetime.
+        daemon = subprocess.Popen([sys.executable, '-I', os.path.realpath(__file__), '_serve', str(fd)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, pass_fds=(fd,), start_new_session=True, env=child_env(), cwd='/')
+        os.close(fd)
+        try:
+            daemon.stdin.write(json.dumps({'pair': pair, 'grant': grant, 'deadline': deadline, 'repo': REPO}).encode())
+            daemon.stdin.close()
+        except OSError:
+            pass
+        if daemon.stdout.readline() != b'ready\n':
+            raise Failure('The merge daemon did not start; run gh-agent unlock again')
+        return {'unlocked': grant, 'repo': REPO, 'duration': args.duration}
+
+    def run_daemon(self, lock_fd):
+        os.fstat(lock_fd)
+        job = json.loads(sys.stdin.buffer.read())
+        global REPO
+        REPO = job['repo']
+        ready = os.dup(1)
+        null = os.open(os.devnull, os.O_RDWR)
+        for n in (0, 1, 2):
+            os.dup2(null, n)
+        os.close(null)
+        # A sleeping Mac can't sign a push or reach GitHub. Blocks idle sleep until the grant ends or its time runs out; closing the lid still sleeps.
+        if sys.platform == 'darwin':
+            subprocess.Popen(['/usr/bin/caffeinate', '-i', '-w', str(os.getpid()), '-t', str(max(1, int(job['deadline'] - time.time())))], env=child_env())
+        self.serve(job['pair'], job['grant'], job['deadline'], ready)
+
+    def authorize(self, obj, grant, deadline, token):
+        if time.time() >= deadline:
+            raise Failure('Grant expired; run gh-agent unlock')
+        action = obj['command']
+        if action == 'dispatch':
+            if obj['workflow'] + '@' + obj['ref'] not in grant['workflows']:
+                raise Failure('Workflow %s on %s is not in this grant; run gh-agent unlock --allow-dispatch %s@%s' % (obj['workflow'], obj['ref'], obj['workflow'], obj['ref']))
+            return '/repos/' + REPO + '/actions/workflows/' + urllib.parse.quote(obj['workflow'], safe='') + '/dispatches', {'ref': obj['ref'], 'inputs': dict(x.split('=', 1) for x in obj['field'])}, 'POST'
+        if action not in ('merge', 'rerun', 'cancel'):
+            raise Failure('Unknown command')
+        if action != 'merge' and not obj.get('pr'):
+            run = self.request('/repos/' + REPO + '/actions/runs/' + str(int(obj['run'])), token=token)
+            name = run['path'].split('@')[0].rsplit('/', 1)[-1]
+            named = '%s#%d' % (name, int(obj['run'])) in grant.get('reruns', [])
+            on_master = run['head_branch'] == 'master' or (name == 'release.yml' and re.fullmatch(r'[a-z0-9-]+-v\d[\w.-]*', run['head_branch'] or ''))
+            if not on_master or run['event'].startswith('pull_request') or not (named or name in grant.get('reruns', [])):
+                raise Failure('This grant has no reruns of %s on master; for a PR run add --pr N, otherwise run gh-agent unlock --allow-rerun %s' % (name, name))
+            created = calendar.timegm(time.strptime(run['created_at'], '%Y-%m-%dT%H:%M:%SZ'))
+            if not named and created < grant['opened'] - 86400:
+                raise Failure('That run is more than 24 hours older than the grant; name it: gh-agent unlock --allow-rerun %s#%d' % (name, int(obj['run'])))
+            return self.run_call(obj, run, token)
+        key = str(int(obj['pr']))
+        pr = self.request('/repos/' + REPO + '/pulls/' + key, token=token)
+        same_repo = ((pr['head'].get('repo') or {}).get('full_name') or '').lower() == REPO
+        if key not in grant['prs'] and not (same_repo and pr['head']['ref'] in grant['branches']):
+            raise Failure('PR ' + key + ' is not in this grant; run gh-agent unlock --pr ' + key)
+        if pr['base']['ref'] != 'master':
+            raise Failure('PR ' + key + ' does not target master')
+        head = pr['head']['sha']
+        if action == 'merge':
+            # Agents push fixes after the touch, so the grant names the PR; the caller names the exact reviewed commit.
+            if obj['expect_head'] != head:
+                raise Failure('PR ' + key + ' head is ' + head + ', not the expected commit; check the new commit first')
+            obj['ref'] = pr['head']['ref']
+            return '/repos/' + REPO + '/pulls/' + key + '/merge', {'sha': head, 'merge_method': 'squash'}, 'PUT'
+        run = self.request('/repos/' + REPO + '/actions/runs/' + str(int(obj['run'])), token=token)
+        # The run must belong to this PR, not only share its commit with another PR.
+        belongs = int(key) in [p.get('number') for p in run.get('pull_requests') or []] or run.get('head_branch') == pr['head']['ref']
+        if run['head_sha'] != head or not run['event'].startswith('pull_request') or not belongs:
+            raise Failure('That is not a PR run on the head of PR ' + key + '; a release or deploy run needs --allow-rerun in the grant, and no --pr here')
+        return self.run_call(obj, run, token)
+
+    def run_call(self, obj, run, token):
+        path = '/repos/' + REPO + '/actions/runs/' + str(int(obj['run']))
+        if obj['command'] == 'cancel':
+            if run['status'] == 'completed':
+                raise Failure('That run has already finished')
+            return path + '/cancel', {}, 'POST'
+        if not obj.get('job'):
+            if run['conclusion'] not in FAILED:
+                raise Failure('That run did not fail (%s); only failed runs can be rerun' % (run['conclusion'] or run['status']))
+            return path + '/rerun-failed-jobs', {}, 'POST'
+        path = '/repos/' + REPO + '/actions/jobs/' + str(int(obj['job']))
+        job = self.request(path, token=token)
+        if job['run_id'] != int(obj['run']):
+            raise Failure('That job does not belong to that run')
+        if job['conclusion'] not in FAILED:
+            raise Failure('That job did not fail (%s); only failed jobs can be rerun' % (job['conclusion'] or job['status']))
+        return path + '/rerun', {}, 'POST'
+
+    def finished(self, grant, token):
+        if grant.get('keep_open') or grant.get('rerun_prs') or grant['workflows'] or grant.get('reruns') or any(b not in grant['done'] for b in grant['branches']):
+            return False
+        return all(self.request('/repos/' + REPO + '/pulls/' + n, token=token)['state'] == 'closed' for n in grant['prs'])
+
+    def close(self, pair, once=False):
+        # Rotating kills the access token. Being offline is not theft: keep trying until the token has expired by itself.
+        while time.time() < pair['expires_at']:
+            try:
+                self.refresh('merge', pair['refresh_token'])
+                return 'access token ended'
+            except Offline:
+                if once:
+                    return None
+                time.sleep(self.c.get('test_retry', 15) if self.c.get('test_only') else 15)
+            except Exception as e:
+                self.write('ALERT', str(e).encode() if isinstance(e, Failure) else b'Could not save the renewed merge login; run gh-agent login merge')
+                return 'ended with a warning; run gh-agent status'
+        return 'access token expired'
+
+    @staticmethod
+    def peer_uid(s):
+        if hasattr(s, 'getpeereid'):
+            return s.getpeereid()[0]
+        if sys.platform == 'darwin':
+            import ctypes
+            uid, gid = ctypes.c_uint(), ctypes.c_uint()
+            if ctypes.CDLL(None, use_errno=True).getpeereid(s.fileno(), ctypes.byref(uid), ctypes.byref(gid)) != 0:
+                raise Failure('Cannot authenticate socket peer; run gh-agent lock')
+            return uid.value
+        return struct.unpack('3i', s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+
+    def serve(self, pair, grant, deadline, ready):
+        self.state.joinpath('daemon.sock').unlink(missing_ok=True)
+        old_mask = os.umask(0o177)
+        server = socket.socket(socket.AF_UNIX)
+        try:
+            server.bind(self.sock)
+        finally:
+            os.umask(old_mask)
+        server.listen(16)
+        server.settimeout(1)
+        os.write(ready, b'ready\n')
+        os.close(ready)
+        outcome = None
+        stop = False
+        next_poll = time.time() + 30
+        try:
+            while not stop and time.time() < deadline:
+                if time.time() >= next_poll:
+                    next_poll = time.time() + 60
+                    try:
+                        if self.finished(grant, pair['access_token']):
+                            self.state.joinpath('last-grant.json').unlink(missing_ok=True)  # nothing is left to ask for again
+                            break
+                    except Failure:
+                        pass  # A failed poll never ends or extends a grant; the deadline still applies.
+                try:
+                    s, _ = server.accept()
+                except socket.timeout:
+                    continue
+                with s:
+                    try:
+                        s.settimeout(3)
+                        if self.peer_uid(s) != os.getuid():
+                            continue
+                        raw = s.makefile('rb').readline(65537)
+                        if len(raw) > 65536:
+                            raise Failure('Request too large')
+                        obj = json.loads(raw)
+                        if obj['command'] not in ('lock', 'status') and obj.get('repo') != REPO:
+                            raise Failure('The open grant is for %s, not %s. Nothing was done. Wait for it to end, or have Anton end it with gh-agent lock' % (REPO, obj.get('repo')))
+                        if obj['command'] == 'lock':
+                            stop = True
+                            outcome = self.close(pair, once=True)
+                            result = {'locked': True, 'detail': outcome or 'offline: the grant is over, still trying to end the access token'}
+                        elif obj['command'] == 'extend':
+                            if not hmac.compare_digest(str(obj.get('proof')).encode(), pair['refresh_token'].encode()):
+                                raise Failure('Not proven by a touch; nothing was added')
+                            for part in ('prs', 'branches', 'workflows', 'reruns'):
+                                grant[part] += [x for x in obj[part] if x not in grant[part]]
+                            result = {'added': True, 'grant': grant, 'minutes_left': max(0, int((deadline - time.time()) / 60))}
+                        elif obj['command'] == 'status':
+                            result = dict(grant, repo=REPO, locked=False, deadline=deadline, minutes_left=max(0, int((deadline - time.time()) / 60)))
+                        else:
+                            path, data, method = self.authorize(obj, grant, deadline, pair['access_token'])
+                            if time.time() >= deadline:
+                                raise Failure('Grant expired; run gh-agent unlock')
+                            try:
+                                result = self.request(path, data, pair['access_token'], method) or {'ok': True}
+                            except Offline:
+                                raise Failure('UNKNOWN: GitHub may have accepted this ' + obj['command'] + '. Read its state on GitHub before doing anything again') from None
+                            if obj['command'] == 'merge':
+                                grant['done'].append(str(obj.pop('ref', '')))
+                                result = {'merged': True, 'sha': result.get('sha'), 'pr': int(obj['pr'])}
+                                next_poll = 0
+                    except Failure as e:
+                        result = {'error': str(e)}
+                    except Exception:
+                        result = {'error': 'Invalid request or connection problem; run gh-agent status'}
+                    try:
+                        s.sendall(json.dumps(result).encode() + b'\n')
+                    except OSError:
+                        pass
+        finally:
+            server.close()
+            Path(self.sock).unlink(missing_ok=True)
+            if outcome is None:
+                self.close(pair)
+
+GRANT_COMMANDS = ('unlock', 'merge', 'rerun', 'cancel', 'dispatch', 'lock', 'status')
+
+UNREACHABLE = 'Could not reach the approval Mac (orion) over the tailnet; it may be asleep or offline. Tell Anton what is ready and stop'
+
+def remote(agent, args, argv):
+    """Thin client: send the grant command to the Mac that holds the merge login and relay its answer.
+    That Mac shows Anton the window, takes the touch, holds the token and calls GitHub; no merge token comes here."""
+    if 'remote' not in agent.c:
+        raise Failure('Merges, reruns and workflow runs for this Mac are approved on Anton\'s work Mac, and that link is not set up yet. '
+                      'Nothing was done. Tell Anton what is ready and stop.')
+    repo = REPO
+    if args.command in ('lock', 'status'):
+        # These take no repo locally; the approval Mac ignores it for them, so send one only when this checkout names one.
+        try:
+            repo = resolve_repo('', agent.c.get('owners', ['ischemist']))
+        except Failure:
+            repo = ''
+    if repo:
+        # Always name the repo resolved here, never one the far side would have to guess.
+        argv, skip = [a for a in argv], False
+        kept = []
+        for a in argv:
+            if skip: skip = False; continue
+            if a == '--repo': skip = True; continue
+            if a.startswith('--repo='): continue
+            kept.append(a)
+        argv = kept + ['--repo', repo]
+    host, _, port = agent.c['remote'].rpartition(':')
+    try:
+        with socket.create_connection((host, int(port)), timeout=15) as s:
+            s.settimeout(720)  # unlock waits while Anton reads the window and touches the key (up to 10 minutes)
+            s.sendall(json.dumps({'argv': argv}).encode() + b'\n')
+            answer = json.loads(s.makefile('rb').readline(1 << 20))
+    except (OSError, ValueError):
+        print(UNREACHABLE, file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(answer, dict) or not isinstance(answer.get('exit'), int):
+        print(UNREACHABLE, file=sys.stderr)
+        sys.exit(1)
+    sys.stdout.write(str(answer.get('stdout') or '')); sys.stdout.flush()
+    sys.stderr.write(str(answer.get('stderr') or '')); sys.stderr.flush()
+    sys.exit(answer['exit'])
+
+def main():
+    os.umask(0o077)
+    # Permit --json anywhere, including token (whose successful output is always the raw token).
+    argv = [v for v in sys.argv[1:] if v != '--json']
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest='command', required=True)
+    q = sub.add_parser('login'); q.add_argument('role', choices=['everyday', 'merge'])
+    sub.add_parser('token')
+    q = sub.add_parser('unlock'); q.add_argument('--pr', type=int, action='append', default=[]); q.add_argument('--branch', action='append', default=[]); q.add_argument('--for', dest='duration', choices=['1h', '6h'], default='1h'); q.add_argument('--allow-dispatch', nargs='+', action='extend', default=[], metavar='WORKFLOW.yml[@REF]'); q.add_argument('--allow-rerun', nargs='+', action='extend', default=[], metavar='WORKFLOW.yml[#RUN_ID]'); q.add_argument('--keep-open', action='store_true'); q.add_argument('--add', action='store_true', help='add to the open grant; its deadline stays'); q.add_argument('--as', dest='model', default='', metavar='MODEL', help='your model and effort, e.g. "Opus 5.5" or "GPT-6.1 Sol medium"'); q.add_argument('--hype', default='', help='your one-line pitch to Anton, shown as a quote'); q.add_argument('--cope', default='', help='your last words if Anton denies')
+    q = sub.add_parser('merge'); q.add_argument('--pr', type=int, required=True); q.add_argument('--expect-head', required=True); q.add_argument('--method', choices=['squash'], default='squash')
+    q = sub.add_parser('rerun'); q.add_argument('--pr', type=int); q.add_argument('--run', type=int, required=True); q.add_argument('--job', type=int)
+    q = sub.add_parser('cancel'); q.add_argument('--pr', type=int); q.add_argument('--run', type=int, required=True)
+    q = sub.add_parser('dispatch'); q.add_argument('--workflow', required=True); q.add_argument('--ref', default='master'); q.add_argument('--field', action='append', default=[])
+    for name in ('unlock', 'merge', 'rerun', 'cancel', 'dispatch'):
+        sub.choices[name].add_argument('--repo', default='', metavar='OWNER/NAME', help='default: this checkout\'s origin')
+    sub.add_parser('lock'); sub.add_parser('status')
+    q = sub.add_parser('_serve'); q.add_argument('lock_fd', type=int)
+    args = p.parse_args(argv)
+    if args.command == 'unlock' and not (args.pr or args.branch or args.allow_dispatch or args.allow_rerun):
+        p.error('name what is granted: --pr N, --branch NAME, --allow-dispatch WORKFLOW or --allow-rerun WORKFLOW')
+    global REPO
+    try:
+        a = Agent()
+        if args.command in ('unlock', 'merge', 'rerun', 'cancel', 'dispatch'):
+            REPO = args.repo = resolve_repo(args.repo, a.c.get('owners', ['ischemist']))
+        if args.command in GRANT_COMMANDS and 'merge_client_id' not in a.c:
+            # This Mac holds no merge login. Grants are approved and held on another Mac (Anton's work Mac, with the Nano).
+            remote(a, args, argv); return
+        if args.command == '_serve':
+            a.run_daemon(args.lock_fd); return
+        if args.command == 'token':
+            print(a.token()); return
+        if args.command == 'login': result = a.login(args.role)
+        elif args.command == 'unlock': result = a.extend(args) if args.add else a.unlock(args)
+        elif args.command == 'status' and not Path(a.sock).exists():
+            alert = a.state / 'ALERT'
+            result = {'locked': True, 'warning': alert.read_text() if alert.exists() else None}
+        elif args.command == 'status' and not a.daemon_alive():
+            result = {'locked': True, 'warning': 'The last merge daemon stopped without ending its token. Run gh-agent unlock, then gh-agent lock, to end it; it dies by itself within 8 hours.'}
+        else: result = a.call(vars(args))
+        print(json.dumps(result))
+    except Exception as e:
+        # Never echo upstream bodies or arbitrary exception text, which can contain credentials.
+        print(str(e) if isinstance(e, Failure) else 'gh-agent failed; inspect configuration, then run gh-agent status', file=sys.stderr)
+        sys.exit(1)
+if __name__ == '__main__':
+    main()

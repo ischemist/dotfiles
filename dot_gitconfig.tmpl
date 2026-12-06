@@ -34,7 +34,20 @@
 	conflictstyle = zdiff3
 [credential "https://github.com"]
 	helper =
+{{- $everyday := stat (joinPath .chezmoi.homeDir ".local/state/gh-agent/everyday.json") }}
+{{- if $everyday }}
+	# The read-only everyday app token: HTTPS can fetch but never push. Pushes go over SSH with the YubiKey.
+	helper = "!f() { test \"$1\" = get || exit 0; t=$(\"$HOME/.local/bin/gh-agent\" token </dev/null) || exit 0; echo username=x-access-token; echo password=$t; }; f"
+{{- else }}
 	helper = !{{ if eq .chezmoi.os "darwin" }}/opt/homebrew/bin/{{ end }}gh auth git-credential
+{{- end }}
 [credential "https://gist.github.com"]
 	helper =
 	helper = !{{ if eq .chezmoi.os "darwin" }}/opt/homebrew/bin/{{ end }}gh auth git-credential
+{{- if $everyday }}
+# Repos of these owners always go over SSH (YubiKey), whatever URL a checkout was cloned with.
+[url "git@github.com:ischemist/"]
+	insteadOf = https://github.com/ischemist/
+[url "git@github.com:anmorgunov/"]
+	insteadOf = https://github.com/anmorgunov/
+{{- end }}
