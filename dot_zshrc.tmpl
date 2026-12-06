@@ -15,3 +15,7 @@ fi
 if [ -f "$HOME/.config/dotfiles/shell/zsh.zsh" ]; then
   source "$HOME/.config/dotfiles/shell/zsh.zsh"
 fi
+
+# Last word on PATH: ~/.local/bin first, after mise, pnpm and Homebrew have prepended theirs.
+# Its gh wrapper must shadow Homebrew's gh, including for T3, which reads PATH through zsh -ilc.
+[ -d "$HOME/.local/bin" ] && path=("$HOME/.local/bin" ${path:#$HOME/.local/bin})
