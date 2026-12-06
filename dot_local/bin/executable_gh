@@ -61,9 +61,10 @@ def main():
         sys.exit('gh wrapper: the real gh is not configured')
     # Tools that ask gh for "the" github.com login (T3 does, and caches it for 5 minutes) get the narrow
     # one: the broad login is gone. The everyday token always has 25+ minutes left when handed out.
-    if args[:2] in (['auth', 'token'], ['auth', 'status']) and not os.environ.get('GH_TOKEN'):
+    explicit = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN')  # a caller's own token always wins
+    if args[:2] in (['auth', 'token'], ['auth', 'status']) and not explicit:
         flags = args[2:]
-        host = next((flags[i + 1] for i, a in enumerate(flags[:-1]) if a in ('-h', '--hostname')), 'github.com')
+        host = next((flags[i + 1] for i, a in enumerate(flags[:-1]) if a in ('-h', '--hostname')), os.environ.get('GH_HOST') or 'github.com')
         host = next((a.split('=', 1)[1] for a in flags if a.startswith('--hostname=')), host)
         if host == 'github.com':
             os.environ['GH_TOKEN'] = everyday_token()
@@ -88,8 +89,9 @@ def main():
                 sys.exit('gh wrapper: name the repo with -R OWNER/NAME')
             if not covered:
                 sys.exit(ELSEWHERE % ', '.join(owners))
-            sys.exit(GRANT % use if 'merge_client_id' in config() else NO_MERGE_APP)
-    if managed and not os.environ.get('GH_TOKEN'):
+            c = config()
+            sys.exit(GRANT % use if 'merge_client_id' in c or 'remote' in c else NO_MERGE_APP)
+    if managed and not explicit:
         os.environ['GH_TOKEN'] = everyday_token()
         if repo is not None and not covered:
             # The narrow login reads public repos but no other private one; say why rather than leave a bare 404.

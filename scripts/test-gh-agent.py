@@ -124,7 +124,8 @@ class Tests(unittest.TestCase):
         self.attach(2); r=self.run_cli('unlock','--pr','1'); self.run_cli('lock')
         self.assertEqual(r.returncode,0,r.stderr); self.assertIn('Touch the 5C NFC',r.stderr)
     def run_cli(self,*args,env=None):
-        return subprocess.run([str(ROOT/'gh-agent'),*args],env=env or self.env,capture_output=True,text=True)
+        # stdin is never a terminal here, as for an agent; WindowChoice covers the terminal cases.
+        return subprocess.run([str(ROOT/'gh-agent'),*args],env=env or self.env,capture_output=True,text=True,stdin=subprocess.DEVNULL)
     def test_twenty_concurrent_refreshes(self):
         self.a.persist('everyday',{'access_token':'ghu_fake_0','refresh_token':'ghr_fake_0','expires_at':time.time()+300})
         with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool:
@@ -142,6 +143,8 @@ class Tests(unittest.TestCase):
                 self.assertEqual(r.returncode,91)
                 # Even a crash writing the marker occurs before the server rotates.
                 saved=self.a.age(self.a.read('merge.age'),'nano-id').decode()
+                if point=='before_request': self.assertEqual(self.server.count,0)
+                if point=='persisted': self.assertEqual(saved,self.server.refresh)
                 if saved != self.server.refresh:
                     with self.assertRaisesRegex(mod.Refused,'gh-agent login merge'): self.a.refresh('merge',saved)
                 for f in self.a.state.iterdir():
@@ -156,7 +159,9 @@ class Tests(unittest.TestCase):
         self.assertNotEqual(old,self.server.access)
         self.assertNotEqual(pair['access_token'],self.server.access)
         self.assertEqual(self.a.age(self.a.read('merge.age'),'nano-id').decode(),self.server.refresh)
-        with self.assertRaises(mod.Failure): self.a.request('/probe',token=old)
+        with self.assertRaisesRegex(mod.Failure,'HTTP 401'): self.a.request('/probe',token=old)
+        with self.assertRaisesRegex(mod.Failure,'HTTP 401'): self.a.request('/probe',token=pair['access_token'])
+        self.assertEqual(self.a.request('/probe',token=self.server.access),{})
     def test_authorization(self):
         g={'prs':['1'],'branches':['three'],'workflows':['ok.yml@master','dry.yml@topic'],'reruns':['release-pr.yml','release.yml','old.yml#30'],'done':[],'opened':time.time()}; far=time.time()+30; tok=self.server.access
         go=lambda o,d=far: self.a.authorize(o,g,d,tok)
@@ -220,13 +225,14 @@ class Tests(unittest.TestCase):
             self.server.prs['1']['head']['sha']='fixed'
             self.assertNotEqual(self.run_cli('merge','--pr','1','--expect-head','abc').returncode,0)
             self.assertFalse([c for c in self.server.calls if c[0]=='PUT'])
+            used=self.server.access  # the grant's token, read before the merge that ends the grant
             ok=self.run_cli('merge','--pr','1','--expect-head','fixed'); self.assertEqual(ok.returncode,0,ok.stderr); self.assertTrue(json.loads(ok.stdout)['merged'])
-            # The only granted PR is merged, so the grant ends by itself and the token dies.
-            used=self.server.access
+            # The only granted PR is merged, so the grant ends by itself, the token dies and the renewed login is saved.
+            saved=lambda: self.a.age(self.a.read('merge.age'),'nano-id').decode()
             for _ in range(60):
-                if not Path(self.a.sock).exists() and self.server.access!=used: break
+                if not Path(self.a.sock).exists() and self.server.access!=used and saved()==self.server.refresh: break
                 time.sleep(.1)
-            self.assertFalse(Path(self.a.sock).exists()); self.assertNotEqual(self.server.access,used)
+            self.assertFalse(Path(self.a.sock).exists()); self.assertNotEqual(self.server.access,used); self.assertEqual(saved(),self.server.refresh)
         finally:
             if Path(self.a.sock).exists(): self.run_cli('lock')
     def test_release_grant_outlives_the_merge(self):
@@ -274,8 +280,11 @@ class Tests(unittest.TestCase):
             self.server.lose=True; r=self.run_cli('merge','--pr','1','--expect-head','abc'); self.assertNotEqual(r.returncode,0); self.assertIn('UNKNOWN',r.stderr)
         finally: self.server.lose=False; self.run_cli('lock')
     def test_offline_is_not_theft(self):
+        # Offline, a stored token is handed out only if it outlives T3's 5-minute cache of gh auth token.
         self.a.persist('everyday',{'access_token':'ghu_fake_0','refresh_token':'ghr_fake_0','expires_at':time.time()+300})
         self.server.down=True
+        with mock.patch.object(mod.time,'sleep'), self.assertRaises(mod.Offline): self.a.token()
+        self.a.persist('everyday',{'access_token':'ghu_fake_0','refresh_token':'ghr_fake_0','expires_at':time.time()+600})
         with mock.patch.object(mod.time,'sleep'): self.assertEqual(self.a.token(),'ghu_fake_0')
         self.server.down=False; self.assertEqual(self.a.token(),self.server.access); self.assertEqual(self.server.count,1)
         self.a.persist('merge',{'refresh_token':self.server.refresh}); pair=self.a.refresh('merge',self.server.refresh)
@@ -396,6 +405,30 @@ class Tests(unittest.TestCase):
         r=self.run_cli('unlock','--pr','1','--repo','someone/elsewhere'); self.assertIn('not covered',r.stderr)
         r=self.run_cli('lock'); self.assertEqual(r.returncode,1); self.assertIn('Could not reach the approval Mac',r.stderr)
         self.assertEqual(self.server.calls,[]); self.assertEqual(self.server.count,0)
+    def test_rerun_must_belong_to_the_granted_pr(self):
+        g={'prs':['1'],'branches':[],'workflows':[],'reruns':[],'done':[],'opened':time.time()}
+        self.server.runs['40']=dict(run('abc',branch='other-pr-branch'),pull_requests=[{'number':9}])
+        with self.assertRaisesRegex(mod.Failure,'not a PR run on the head of PR 1'):
+            self.a.authorize({'command':'rerun','pr':1,'run':40},g,time.time()+30,self.server.access)
+        self.server.runs['41']=dict(run('abc',branch='other-pr-branch'),pull_requests=[{'number':1}])
+        self.assertIn('rerun-failed-jobs',self.a.authorize({'command':'rerun','pr':1,'run':41},g,time.time()+30,self.server.access)[0])
+    def test_merged_pr_grant_stays_open_for_its_reruns(self):
+        self.server.prs['1'].update(state='closed',merged=True)
+        r=self.run_cli('unlock','--pr','1'); self.assertEqual(r.returncode,0,r.stderr)
+        try:
+            self.assertEqual(json.loads(r.stdout)['unlocked']['rerun_prs'],['1'])
+            self.assertFalse(self.a.finished(json.loads(r.stdout)['unlocked'],self.server.access))
+        finally: self.run_cli('lock')
+    def test_wrapper_names_gh_agent_when_approval_is_remote_and_respects_callers(self):
+        real=self.root/'real-gh'; real.write_text('#!/usr/bin/env python3\nimport os,json,sys\nprint(json.dumps({"gh_token":os.environ.get("GH_TOKEN"),"args":sys.argv[1:]}))\n'); real.chmod(0o700)
+        remote_cfg=self.root/'remote.json'; remote_cfg.write_text(json.dumps({k:v for k,v in self.c.items() if k!='merge_client_id'}|{'remote':'127.0.0.1:1'})); remote_cfg.chmod(0o600)
+        env=dict(self.env,GH_AGENT_REAL_GH=str(real),GH_AGENT_CONFIG=str(remote_cfg))
+        p=subprocess.run([str(ROOT/'gh'),'pr','merge','1'],env=env,capture_output=True,text=True)
+        self.assertNotEqual(p.returncode,0); self.assertIn('gh-agent unlock --pr N --as MODEL',p.stderr)
+        p=subprocess.run([str(ROOT/'gh'),'pr','view'],env=dict(env,GITHUB_TOKEN='callers-own'),capture_output=True,text=True)
+        self.assertIsNone(json.loads(p.stdout)['gh_token'])
+        p=subprocess.run([str(ROOT/'gh'),'auth','token'],env=dict(env,GH_HOST='ghe.example.com'),capture_output=True,text=True)
+        self.assertEqual(json.loads(p.stdout)['args'],['auth','token'])
     def test_daemon_unlock_and_lock(self):
         r=self.run_cli('unlock','--pr','1')
         self.assertEqual(r.returncode,0,r.stderr)

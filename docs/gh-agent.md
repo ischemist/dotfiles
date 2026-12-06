@@ -22,7 +22,7 @@ Agents run `gh-agent unlock --pr N --as "MODEL"` themselves with an 11-minute ti
 ```sh
 swiftc -O -parse-as-library scripts/gh-agent/grant-window.swift -o ~/.local/libexec/gh-agent-window   # only where grants run locally
 python3 -I scripts/test-gh-agent.py
-gh-agent-window --snapshot ask OUT.png VIBE < request.json   # renders offscreen; never pop a test window on Anton's screen
+~/.local/libexec/gh-agent-window --snapshot ask OUT.png VIBE < request.json   # renders offscreen; never pop a test window on Anton's screen
 ```
 
-The wrapper is deployed only where `~/.local/state/gh-agent/everyday.json` exists (`.chezmoiignore.tmpl`), because without a login it would break gh. T3 picks up the PATH change after a restart.
+The wrapper, the token credential helper and the SSH rewrites are deployed only where `~/.local/state/gh-agent/everyday.json` exists (`.chezmoiignore.tmpl`, `dot_gitconfig.tmpl`), because without a login they would break gh and HTTPS git. T3 picks up the PATH change after a restart.

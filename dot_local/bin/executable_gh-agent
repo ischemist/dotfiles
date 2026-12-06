@@ -227,7 +227,8 @@ class Agent:
                 try:
                     p = self.refresh('everyday', p['refresh_token'])
                 except Offline:
-                    if p['expires_at'] - time.time() < 60:
+                    # Offline: hand out the stored token only if it outlives a consumer's cache (T3 keeps gh auth token 5 minutes).
+                    if p['expires_at'] - time.time() < 360:
                         raise
             return p['access_token']
 
@@ -297,7 +298,7 @@ class Agent:
         for n in args.pr:
             try:
                 pr = self.request('/repos/%s/pulls/%d' % (REPO, n), token=self.token())
-                merged, title = bool(pr.get('merged')), pr['title'][:160]
+                merged, title = bool(pr.get('merged')), ''.join(c for c in ' '.join(pr['title'].split()) if c.isprintable())[:160]
                 stat = '+%d \u2212%d' % (pr['additions'], pr['deletions']) if 'additions' in pr else None
             except Failure:
                 merged, title, stat = False, '(title unavailable)', None
@@ -379,10 +380,13 @@ class Agent:
         pair = self.refresh('merge', self.touch(key, 3 if window else 1, window))
         token = pair['access_token']
         grant = {'prs': [str(n) for n in args.pr], 'branches': list(args.branch), 'workflows': [w if '@' in w else w + '@master' for w in args.allow_dispatch], 'reruns': list(args.allow_rerun), 'done': [], 'keep_open': args.keep_open, 'opened': time.time()}
+        grant['rerun_prs'] = []
         for n in grant['prs']:
             pr = self.request('/repos/' + REPO + '/pulls/' + n, token=token)
             if pr['state'] != 'open' and not pr.get('merged'):
                 raise Failure('PR ' + n + ' was closed without merging; nothing was unlocked')
+            if pr.get('merged'):
+                grant['rerun_prs'].append(n)  # granted for its checks only; its closed state is not finished work
         deadline = time.time() + (3600 if args.duration == '1h' else 21600)
         again = ['gh-agent unlock --repo ' + REPO] + ['--pr %d' % n for n in args.pr] + ['--branch ' + b for b in args.branch] + ['--allow-dispatch ' + w for w in args.allow_dispatch] + ['--allow-rerun ' + w for w in args.allow_rerun]
         again += ['--keep-open'] * args.keep_open + ['--for 6h'] * (args.duration == '6h')
@@ -452,7 +456,9 @@ class Agent:
             obj['ref'] = pr['head']['ref']
             return '/repos/' + REPO + '/pulls/' + key + '/merge', {'sha': head, 'merge_method': 'squash'}, 'PUT'
         run = self.request('/repos/' + REPO + '/actions/runs/' + str(int(obj['run'])), token=token)
-        if run['head_sha'] != head or not run['event'].startswith('pull_request'):
+        # The run must belong to this PR, not only share its commit with another PR.
+        belongs = int(key) in [p.get('number') for p in run.get('pull_requests') or []] or run.get('head_branch') == pr['head']['ref']
+        if run['head_sha'] != head or not run['event'].startswith('pull_request') or not belongs:
             raise Failure('That is not a PR run on the head of PR ' + key + '; a release or deploy run needs --allow-rerun in the grant, and no --pr here')
         return self.run_call(obj, run, token)
 
@@ -475,7 +481,7 @@ class Agent:
         return path + '/rerun', {}, 'POST'
 
     def finished(self, grant, token):
-        if grant.get('keep_open') or grant['workflows'] or grant.get('reruns') or any(b not in grant['done'] for b in grant['branches']):
+        if grant.get('keep_open') or grant.get('rerun_prs') or grant['workflows'] or grant.get('reruns') or any(b not in grant['done'] for b in grant['branches']):
             return False
         return all(self.request('/repos/' + REPO + '/pulls/' + n, token=token)['state'] == 'closed' for n in grant['prs'])
 
