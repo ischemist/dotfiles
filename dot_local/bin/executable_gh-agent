@@ -72,6 +72,13 @@ def child_env():
     env['PATH'] = '/opt/homebrew/bin:' + env.get('PATH', '/usr/bin:/bin')
     return env
 
+def daemon_env():
+    # Agent hosts end a finished session's processes by finding its environment markers (CLAUDE_*, T3CODE_*), even
+    # in a new process session, so a daemon carrying them dies when the agent that asked for it goes idle.
+    # The daemon outlives that agent, so it starts with only the variables it reads.
+    keep = ('PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'TMPDIR', 'GH_AGENT_CONFIG', 'GH_AGENT_CRASH', 'SSL_CERT_FILE', 'HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy')
+    return {k: v for k, v in child_env().items() if k in keep}
+
 class Agent:
     def __init__(self):
         self.config_path = Path(os.environ.get('GH_AGENT_CONFIG', '~/.config/gh-agent/config.json')).expanduser()
@@ -394,7 +401,7 @@ class Agent:
         # A fresh process, not a fork: macOS networking crashes in a forked child. The tokens travel through a private
         # pipe, and the inherited descriptor keeps the role lock for the daemon's lifetime.
         daemon = subprocess.Popen([sys.executable, '-I', os.path.realpath(__file__), '_serve', str(fd)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, pass_fds=(fd,), start_new_session=True, env=child_env(), cwd='/')
+                                  stderr=subprocess.DEVNULL, pass_fds=(fd,), start_new_session=True, env=daemon_env(), cwd='/')
         os.close(fd)
         try:
             daemon.stdin.write(json.dumps({'pair': pair, 'grant': grant, 'deadline': deadline, 'repo': REPO}).encode())

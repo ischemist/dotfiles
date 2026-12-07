@@ -198,6 +198,8 @@ class Tests(unittest.TestCase):
             ps = [l for l in subprocess.run(['ps', '-Eaxww', '-o', 'pid,ppid,command'], capture_output=True, text=True).stdout.splitlines() if '_serve' in l and str(ROOT) in l]
             self.assertEqual(len(ps), 1, ps)
             self.assertNotIn('ghu_fake', ps[0]); self.assertNotIn('ghr_fake', ps[0])
+            # Agent hosts kill processes that carry a finished session's markers; the grant must outlive its requester.
+            self.assertNotIn('T3CODE_', ps[0]); self.assertNotIn('CLAUDE', ps[0])
             self.assertNotEqual(self.run_cli('unlock', '--pr', '1').returncode, 0)
             pid = int(ps[0].split()[0]); os.kill(pid, 9); time.sleep(.3)
             self.assertIn('stopped without ending', self.run_cli('status').stdout)
