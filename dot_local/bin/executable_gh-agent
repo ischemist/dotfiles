@@ -76,7 +76,7 @@ def daemon_env():
     # Agent hosts end a finished session's processes by finding its environment markers (CLAUDE_*, T3CODE_*), even
     # in a new process session, so a daemon carrying them dies when the agent that asked for it goes idle.
     # The daemon outlives that agent, so it starts with only the variables it reads.
-    keep = ('PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'TMPDIR', 'GH_AGENT_CONFIG', 'GH_AGENT_CRASH', 'SSL_CERT_FILE', 'HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy')
+    keep = ('PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'TMPDIR', 'GH_AGENT_CONFIG', 'GH_AGENT_CRASH', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy')
     return {k: v for k, v in child_env().items() if k in keep}
 
 class Agent:
