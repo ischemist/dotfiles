@@ -93,6 +93,8 @@ class Tests(unittest.TestCase):
         self.c={'test_only':True,'everyday_client_id':'fake-everyday','owners':['ischemist'],'test_server':'http://127.0.0.1:'+str(self.server.server_port),'state_dir':str(self.root/'state'),'merge_client_id':'fake','keys':[{'name':'5C Nano','serial':1,'identity':'nano-id'},{'name':'5C NFC','serial':2,'identity':'nfc-id'}],'recipients':['fake-recipient'],'age':str(age),'test_retry':0.2,'test_dialog':str(self.dialog)}
         self.config.write_text(json.dumps(self.c)); self.config.chmod(0o600)
         self.env={k:v for k,v in os.environ.items() if not any(x in k.upper() for x in ('TOKEN','SECRET','AUTH','PASSWORD'))}; self.env['GH_AGENT_CONFIG']=str(self.config); self.env['GH_REPO']=TEST_REPO; mod.REPO=TEST_REPO
+        # As an agent host would: the grant daemon must not inherit these markers.
+        self.env.update(T3CODE_THREAD_ID='test', CLAUDECODE='1')
         self.patch=mock.patch.dict(os.environ,self.env,clear=True); self.patch.start()
         self.a=mod.Agent()
         self.a.persist('everyday',{'access_token':'ghu_fake_0','refresh_token':'ghr_fake_0','expires_at':time.time()+20000})
@@ -198,6 +200,8 @@ class Tests(unittest.TestCase):
             ps = [l for l in subprocess.run(['ps', '-Eaxww', '-o', 'pid,ppid,command'], capture_output=True, text=True).stdout.splitlines() if '_serve' in l and str(ROOT) in l]
             self.assertEqual(len(ps), 1, ps)
             self.assertNotIn('ghu_fake', ps[0]); self.assertNotIn('ghr_fake', ps[0])
+            # Agent hosts kill processes that carry a finished session's markers; the grant must outlive its requester.
+            self.assertNotIn(' T3CODE_THREAD_ID=', ps[0]); self.assertNotIn(' CLAUDECODE=', ps[0])
             self.assertNotEqual(self.run_cli('unlock', '--pr', '1').returncode, 0)
             pid = int(ps[0].split()[0]); os.kill(pid, 9); time.sleep(.3)
             self.assertIn('stopped without ending', self.run_cli('status').stdout)
